@@ -36,6 +36,7 @@ import {
   CanvasFileReferenceError,
   CanvasPersistenceError,
   acquireDurableStateLock,
+  canvasRevision,
   commitCanvasMutation,
   durableStatePath,
   loadDurableState,
@@ -100,7 +101,8 @@ function getActiveSelection(): string[] {
 
 // Broadcast to all connected clients
 function broadcast(message: WebSocketMessage): void {
-  const data = JSON.stringify(message);
+  // Every message carries the scene revision, so a tab knows which state it holds.
+  const data = JSON.stringify({ ...message, revision: canvasRevision() });
   clients.forEach(client => {
     try {
       if (client.readyState === WebSocket.OPEN) {
@@ -191,6 +193,7 @@ wss.on('connection', (ws: WebSocket) => {
   const initialMessage: InitialElementsMessage & { files?: Record<string, ExcalidrawFile> } = {
     type: 'initial_elements',
     elements: Array.from(elements.values()),
+    revision: canvasRevision(),
     ...(files.size > 0 ? { files: filesObj } : {})
   };
   ws.send(JSON.stringify(initialMessage));
@@ -383,7 +386,8 @@ app.get('/api/elements', (req: Request, res: Response) => {
     res.json({
       success: true,
       elements: elementsArray,
-      count: elementsArray.length
+      count: elementsArray.length,
+      revision: canvasRevision()
     });
   } catch (error) {
     logger.error('Error fetching elements:', error);
@@ -953,7 +957,7 @@ app.post('/api/elements/from-mermaid', (req: Request, res: Response) => {
 app.post('/api/elements/sync', (req: Request, res: Response) => {
   try {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
-    const { elements: frontendElements, timestamp } = body;
+    const { elements: frontendElements, timestamp, baseRevision } = body;
 
     // Validate input data
     if (!Array.isArray(frontendElements)) {
@@ -965,8 +969,21 @@ app.post('/api/elements/sync', (req: Request, res: Response) => {
 
     logger.info(`Sync request received: ${frontendElements.length} elements`, {
       timestamp,
-      elementCount: frontendElements.length
+      elementCount: frontendElements.length,
+      baseRevision
     });
+
+    // A sync replaces the whole scene. If the tab's scene is older than the
+    // server's, the tab missed a change, and saving it would erase that change.
+    // Callers that send no baseRevision (older tabs, scripts) keep the old behaviour.
+    if (typeof baseRevision === 'number' && baseRevision !== canvasRevision()) {
+      logger.warn(`Rejected stale sync: tab revision ${baseRevision}, server revision ${canvasRevision()}`);
+      return res.status(409).json({
+        success: false,
+        error: 'The canvas changed since this tab loaded it. Reload the scene before syncing.',
+        revision: canvasRevision()
+      });
+    }
 
     // Record element count before sync
     const beforeCount = elements.size;
@@ -1017,7 +1034,8 @@ app.post('/api/elements/sync', (req: Request, res: Response) => {
       count: successCount,
       syncedAt: new Date().toISOString(),
       beforeCount,
-      afterCount: elements.size
+      afterCount: elements.size,
+      revision: canvasRevision()
     });
 
   } catch (error) {
@@ -1050,7 +1068,7 @@ app.post('/api/files', (req: Request, res: Response) => {
 
     commitCanvasMutation(() => {
       preparedFiles.forEach(file => files.set(file.id, file));
-    });
+    }, { changesElements: false });
     // Broadcast only after every referenced blob and the checkpoint are durable.
     broadcast({ type: 'files_added', files: fileList });
     res.json({ success: true, count: fileList.length });
@@ -1071,7 +1089,7 @@ app.delete('/api/files/:id', (req: Request, res: Response) => {
     if (!files.has(id)) {
       return res.status(404).json({ success: false, error: `File with ID ${id} not found` });
     }
-    commitCanvasMutation(() => files.delete(id));
+    commitCanvasMutation(() => files.delete(id), { changesElements: false });
     broadcast({ type: 'file_deleted', fileId: id });
     res.json({ success: true });
   } catch (error) {

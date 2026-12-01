@@ -581,3 +581,48 @@ test('an element link to a missing element still reports it', async ({ page, req
   await expect(syncButton(page)).toBeEnabled();
   await expect(notFoundToast(page)).toBeVisible();
 });
+
+// A sync replaces the whole server scene. A tab that missed a change must not
+// erase it: the server refuses the stale sync and the tab loads the real scene.
+test('a tab that missed a change cannot erase it with an autosync', async ({ page, request }) => {
+  await seed(request, frameScene());
+  // Drop the batch broadcast so this tab never sees the agent's new element.
+  await page.routeWebSocket('**', socket => {
+    const upstream = socket.connectToServer();
+    upstream.onMessage(message => {
+      if (JSON.parse(String(message)).type === 'elements_batch_created') return;
+      socket.send(message);
+    });
+  });
+  await page.goto('/');
+  await expect(syncButton(page)).toBeEnabled();
+  const added = await request.post('/api/elements/batch', {
+    data: { elements: [{ id: 'agent-box', type: 'rectangle', x: 600, y: 0, width: 80, height: 60 }] },
+  });
+  expect(added.ok()).toBeTruthy();
+
+  const refused = page.waitForResponse(r => r.url().endsWith('/api/elements/sync') && r.status() === 409);
+  await page.mouse.click(850, 650);
+  await page.keyboard.press('r');
+  await page.mouse.move(750, 450);
+  await page.mouse.down();
+  await page.mouse.move(850, 550, { steps: 5 });
+  await page.mouse.up();
+  await refused;
+
+  // The agent's element is still saved, and the tab now shows it.
+  expect((await serverScene(request)).some(e => e.id === 'agent-box')).toBe(true);
+  await expect.poll(() => page.evaluate(() => fetch('/api/elements').then(r => r.json()).then(j => j.revision)))
+    .toBeGreaterThan(0);
+  const visible = await sync(page, request);
+  expect(visible.some(e => e.id === 'agent-box')).toBe(true);
+  expectFrame(visible);
+});
+
+test('a sync from another tab reloads this tab', async ({ page, request }) => {
+  await page.goto('/');
+  await expect(syncButton(page)).toBeEnabled();
+  await seed(request, frameScene());
+  await expect(page.getByText('repro-frame', { exact: true })).toBeVisible();
+  expectFrame(await sync(page, request));
+});

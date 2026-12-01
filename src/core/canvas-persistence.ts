@@ -910,7 +910,26 @@ function requireInitializedState(): void {
   }
 }
 
-export function commitCanvasMutation<T>(mutate: () => T): T {
+// Counts committed element changes since this process started. A browser tab
+// sends the revision its scene is based on when it syncs, so the server can
+// refuse a full-scene overwrite from a tab that missed a change. File uploads
+// do not count: files are keyed by id and never overwritten by a sync.
+let sceneRevision = 0;
+
+export function canvasRevision(): number {
+  return sceneRevision;
+}
+
+export function commitCanvasMutation<T>(
+  mutate: () => T,
+  { changesElements = true }: { changesElements?: boolean } = {}
+): T {
+  const value = commitToState(mutate);
+  if (changesElements) sceneRevision += 1;
+  return value;
+}
+
+function commitToState<T>(mutate: () => T): T {
   const statePath = durableStatePath();
   if (!statePath) return mutate();
 

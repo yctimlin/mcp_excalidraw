@@ -85,6 +85,8 @@ interface ExportImageOptions {
 
 interface WebSocketMessage {
   type: string;
+  // Server scene revision after this message (see canvasRevision on the server).
+  revision?: number;
   format?: 'png' | 'svg';
   background?: boolean;
   options?: ExportImageOptions;
@@ -114,6 +116,7 @@ interface ApiResponse {
   count?: number;
   error?: string;
   message?: string;
+  revision?: number;
 }
 
 type SyncStatus = 'idle' | 'syncing' | 'success' | 'error';
@@ -165,6 +168,12 @@ function App(): JSX.Element {
   // every re-render, including the one each sync causes, so autosync only
   // runs when the scene differs from this.
   const serverSceneHashRef = useRef<number | null>(null)
+  // Server revision of the scene this tab shows. Sent with each sync so the
+  // server can refuse to overwrite changes this tab has not seen.
+  const sceneRevisionRef = useRef<number | null>(null)
+  const rememberRevision = (revision: unknown): void => {
+    sceneRevisionRef.current = typeof revision === 'number' ? revision : null
+  }
   // Image files the server already holds, so each sync uploads only new ones
   const serverFileIdsRef = useRef<Set<string>>(new Set())
   const lastReportedSelectionRef = useRef<string>('')
@@ -325,6 +334,7 @@ function App(): JSX.Element {
       await preloadCanvasFonts()
       if (generation !== sceneGenerationRef.current) return
       applyServerScene(result.elements.map(cleanElementForExcalidraw), generation, filesResult.files)
+      rememberRevision(result.revision)
     } catch (error) {
       failSceneLoad(error, generation)
     }
@@ -483,8 +493,14 @@ function App(): JSX.Element {
           break
 
         case 'elements_synced':
-          console.log(`Sync confirmed by server: ${data.count} elements`)
-          // Sync confirmation already handled by HTTP response
+          // The message has no elements. If another tab synced, this tab's
+          // scene is now old, so load the full scene. Our own sync is handled
+          // by its HTTP response, and a tab that is loading or failed keeps
+          // its own recovery path.
+          if (sceneLoadStatusRef.current === 'ready' && !syncInFlightRef.current &&
+              data.revision !== sceneRevisionRef.current) {
+            void loadExistingElements()
+          }
           break
 
         case 'sync_status':
@@ -741,6 +757,9 @@ function App(): JSX.Element {
         default:
           console.log('Unknown WebSocket message type:', data.type)
       }
+      if (data.type === 'initial_elements' || data.type === 'canvas_cleared' || SCENE_MUTATIONS.has(data.type)) {
+        rememberRevision(data.revision)
+      }
     } catch (error) {
       console.error('Error processing WebSocket message:', error, data)
       if (data.type === 'initial_elements' || data.type === 'canvas_cleared' || SCENE_MUTATIONS.has(data.type)) {
@@ -835,13 +854,15 @@ function App(): JSX.Element {
         },
         body: JSON.stringify({
           elements: backendElements,
-          timestamp: new Date().toISOString()
+          timestamp: new Date().toISOString(),
+          baseRevision: sceneRevisionRef.current ?? undefined
         })
       })
 
       if (response.ok) {
         const result: ApiResponse = await response.json()
         serverSceneHashRef.current = syncedHash
+        rememberRevision(result.revision)
         setLastSyncTime(new Date())
         console.log(`Sync successful: ${result.count} elements synced`)
 
@@ -850,6 +871,12 @@ function App(): JSX.Element {
           // Reset status after 2 seconds
           setTimeout(() => setSyncStatus('idle'), 2000)
         }
+      } else if (response.status === 409) {
+        // This tab missed a change. Saving would erase it, so show the
+        // server's scene instead.
+        console.warn('Sync refused: the canvas changed on the server. Reloading the scene.')
+        if (!silent) setSyncStatus('error')
+        void loadExistingElements()
       } else {
         const error: ApiResponse = await response.json()
         console.error('Sync failed:', error.error)
