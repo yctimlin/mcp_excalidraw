@@ -391,6 +391,7 @@ test('explicit clear succeeds after loading and remains empty on reload', async 
   await seed(request, frameScene());
   await page.goto('/');
   await expect(syncButton(page)).toBeEnabled();
+  page.once('dialog', dialog => dialog.accept());
   await page.getByRole('button', { name: 'Clear Canvas', exact: true }).click();
   await expect.poll(() => serverScene(request)).toEqual([]);
   await page.reload();
@@ -456,6 +457,7 @@ test('failed clear keeps the visible and saved scene protected', async ({ page, 
   await expect(syncButton(page)).toBeEnabled();
   const before = await serverScene(request);
   await page.route('**/api/elements/clear', route => route.fulfill({ status: 503, json: { error: 'unavailable' } }));
+  page.once('dialog', dialog => dialog.accept());
   await page.getByRole('button', { name: 'Clear Canvas', exact: true }).click();
   await expect(warning(page)).toBeVisible();
   await expect(page.getByText('repro-frame', { exact: true })).toBeVisible();
@@ -580,4 +582,16 @@ test('an element link to a missing element still reports it', async ({ page, req
   await page.goto('/?element=missing-element');
   await expect(syncButton(page)).toBeEnabled();
   await expect(notFoundToast(page)).toBeVisible();
+});
+
+test('clear shortcut asks first and keeps the scene when dismissed', async ({ page, request }) => {
+  await seed(request, frameScene());
+  await page.goto('/');
+  await expect(syncButton(page)).toBeEnabled();
+  const before = await serverScene(request);
+  const dialog = page.waitForEvent('dialog');
+  await page.keyboard.press('Control+Alt+Backspace');
+  await (await dialog).dismiss();
+  await expect(page.getByText('repro-frame', { exact: true })).toBeVisible();
+  expect(await serverScene(request)).toEqual(before);
 });
