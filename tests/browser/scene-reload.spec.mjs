@@ -211,7 +211,7 @@ test('reconnect and server incremental updates preserve an existing frame', asyn
   await page.goto('/');
   await expect(syncButton(page)).toBeEnabled();
   socket.reconnect();
-  await expect(page.getByText('Disconnected', { exact: true })).toBeVisible();
+  await expect(page.getByRole('status', { name: 'Disconnected', exact: true })).toBeVisible();
   await expect(syncButton(page)).toBeDisabled();
   await expect(syncButton(page)).toBeEnabled({ timeout: 15000 });
   const created = await request.post('/api/elements', {
@@ -589,9 +589,10 @@ test('clear shortcut asks first and keeps the scene when dismissed', async ({ pa
   await page.goto('/');
   await expect(syncButton(page)).toBeEnabled();
   const before = await serverScene(request);
-  const dialog = page.waitForEvent('dialog');
+  let asked = false;
+  page.once('dialog', dialog => { asked = true; void dialog.dismiss(); });
   await page.keyboard.press('Control+Alt+Backspace');
-  await (await dialog).dismiss();
+  expect(asked).toBe(true);
   await expect(page.getByText('repro-frame', { exact: true })).toBeVisible();
   expect(await serverScene(request)).toEqual(before);
 });
