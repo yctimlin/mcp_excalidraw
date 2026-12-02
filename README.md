@@ -286,6 +286,9 @@ The MCP server runs over stdio. Since v1.1 the simplest config is `npx` — no c
 | `EXCALIDRAW_SHARE_UPLOAD_URL` | Where `share` uploads the encrypted scene (an excalidraw-json `POST` endpoint) | `https://json.excalidraw.com/api/v2/post/` |
 | `EXCALIDRAW_SHARE_BASE_URL` | Excalidraw app that share links open in | `https://excalidraw.com` |
 | `PORT` / `HOST` | Canvas server bind address | `3000` / `127.0.0.1` |
+| `ENABLE_MCP_HTTP` | Set `true` on the canvas server to also mount Streamable HTTP MCP at `/mcp` | `false` |
+| `MCP_ALLOWED_HOSTS` | Comma-separated extra hostnames allowed in `Host` header for `/mcp` | (localhost only on loopback bind) |
+| `MCP_ALLOWED_ORIGINS` | Comma-separated extra hostnames or origins allowed in `Origin` header for `/mcp` | (localhost only on loopback bind) |
 | `LOG_LEVEL` | Log verbosity (`error`, `warn`, `info`, `debug`) | `info` |
 | `LOG_FILE_PATH` | Log file location | `~/Library/Logs/excalidraw-mcp.log` (macOS), `$XDG_STATE_HOME/excalidraw-mcp/excalidraw.log` (Linux), `%LOCALAPPDATA%\Excalidraw-MCP\excalidraw.log` (Windows) |
 
@@ -296,9 +299,26 @@ There are two separate connections:
 - **MCP client ↔ MCP process:** an MCP client that supports local commands launches the stdio MCP process and owns its stdin/stdout.
 - **MCP process ↔ canvas:** `EXPRESS_SERVER_URL` points to the canvas server's REST API. The browser UI uses a WebSocket on that same server and port.
 
-The canvas HTTP URL is not an MCP HTTP endpoint. This project does not expose MCP at `/mcp` or `/sse`; those paths are not part of its transport.
+The canvas HTTP server does **not** expose MCP by default (`/mcp` returns `404` unless opted in). To serve both the visual canvas UI and a Streamable HTTP MCP endpoint from one process (or one container), set `ENABLE_MCP_HTTP=true` — this mounts stateless Streamable HTTP MCP (supporting both MCP `2026-07-28` and `2025-06-18`) at `/mcp` on the same port:
 
-To keep a remote canvas on its default loopback-only binding, run the MCP process on your workstation and tunnel the canvas port to that machine:
+```bash
+ENABLE_MCP_HTTP=true PORT=3000 node dist/server.js
+# Canvas UI:  http://127.0.0.1:3000
+# MCP HTTP:   http://127.0.0.1:3000/mcp
+```
+
+Or run the single all-in-one Docker container (which enables `ENABLE_MCP_HTTP=true` by default):
+
+```bash
+docker compose --profile all-in-one up
+# or build and run directly:
+docker build -f Dockerfile.all-in-one -t mcp-excalidraw-all-in-one .
+docker run -d -p 3000:3000 --name mcp-excalidraw mcp-excalidraw-all-in-one
+```
+
+HTTP-capable MCP clients (Claude Code, Cursor, Open WebUI, LM Studio, etc.) can then connect directly to `http://127.0.0.1:3000/mcp` (or your reverse-proxied HTTPS URL). On loopback binds (`127.0.0.1`, `localhost`, `::1`), `/mcp` validates `Host` and `Origin` headers against localhost allowlists to prevent DNS rebinding; use `MCP_ALLOWED_HOSTS` / `MCP_ALLOWED_ORIGINS` to allow additional hostnames (e.g. behind a reverse proxy or on Docker networks).
+
+To keep a remote canvas on its default loopback-only binding with a stdio MCP client, run the MCP process on your workstation and tunnel the canvas port to that machine:
 
 ```bash
 # Keep this running. The remote canvas remains bound to remote 127.0.0.1:3000.
@@ -324,9 +344,7 @@ Then configure the local MCP process against the local end of the tunnel. The UR
 
 Start the tunnel before the MCP client and leave it open while tools run. In this example the MCP process and browser run on the workstation, so both can use `http://127.0.0.1:13000`; the WebSocket also follows the page's host and port. `127.0.0.1` always means the machine or container running that process. If the MCP process runs in a container, the workstation's loopback tunnel is not that container's loopback: run the tunnel in the same network namespace as the MCP process, or configure a canvas address that is reachable from the container and protect any listener exposed beyond loopback.
 
-If an Open WebUI, LM Studio, or other MCP client setup accepts only HTTP-based MCP connections, it cannot use the canvas URL in place of MCP. It needs a separately configured stdio-to-HTTP MCP bridge in front of this stdio server; bridge setup and client transport support are outside this project.
-
-As a direct-LAN alternative, run the canvas process with an explicit non-loopback bind, for example from a built source checkout: `HOST=0.0.0.0 PORT=3000 node dist/server.js`. Then set the MCP process's `EXPRESS_SERVER_URL` to `http://canvas-host:3000`. The canvas container already binds `HOST=0.0.0.0`, and Compose publishes `3000:3000`; scope that port mapping or bind it to a trusted interface when possible. The CLI `start` command only auto-starts a loopback canvas, so it is not the way to create this LAN listener. The source default remains `HOST=127.0.0.1`.
+As a direct-LAN alternative, run the canvas process with an explicit non-loopback bind, for example from a built source checkout: `HOST=0.0.0.0 PORT=3000 node dist/server.js`. Then set the MCP process's `EXPRESS_SERVER_URL` to `http://canvas-host:3000`. The canvas and all-in-one containers already bind `HOST=0.0.0.0`, and Compose publishes `3000:3000`; scope that port mapping or bind it to a trusted interface when possible. The CLI `start` command only auto-starts a loopback canvas, so it is not the way to create this LAN listener. The source default remains `HOST=127.0.0.1`.
 
 Direct LAN access exposes the canvas REST and WebSocket APIs, which have no built-in authentication and use permissive CORS middleware. Restrict that port to a trusted network/VPN with firewall or network-level access controls; do not expose it to the public internet.
 
@@ -581,12 +599,20 @@ node dist/index.js                # MCP server over stdio (terminal 2, usually l
 node dist/bin.js status           # or drive the CLI straight from the build
 ```
 
-Docker canvas server:
+All-in-one Docker container (Canvas UI at `http://localhost:3000` + Streamable HTTP MCP at `http://localhost:3000/mcp`):
+```bash
+docker build -f Dockerfile.all-in-one -t mcp-excalidraw-all-in-one .
+docker run -d -p 3000:3000 --name mcp-excalidraw mcp-excalidraw-all-in-one
+# or with Docker Compose:
+docker compose --profile all-in-one up
+```
+
+Separate Docker canvas server:
 ```bash
 docker run -d -p 3000:3000 --name mcp-excalidraw-canvas ghcr.io/yctimlin/mcp_excalidraw-canvas:latest
 ```
 
-MCP server image: `ghcr.io/yctimlin/mcp_excalidraw:latest` (stdio; point `EXPRESS_SERVER_URL` at the canvas container).
+Separate MCP stdio server image: `ghcr.io/yctimlin/mcp_excalidraw:latest` (stdio; point `EXPRESS_SERVER_URL` at the canvas container).
 
 ## Testing
 
@@ -607,11 +633,12 @@ curl http://127.0.0.1:3000/health
 
 ### Regression Checks
 
-`npm test` builds the server and runs seven suites, each also available on its own:
+`npm test` builds the server and runs eight suites, each also available on its own:
 
 ```bash
 npm test
 npm run test:mcp      # MCP stdio wire protocol (see below)
+npm run test:mcp-http # MCP Streamable HTTP (/mcp) + in-process canvas sync + Host/Origin guards
 npm run test:bind     # default loopback bind, duplicate-start refusal
 npm run test:render   # headless renderer, export order keys, scene-prep stability
 npm run test:state    # atomic import and snapshot restore, sync validation
@@ -723,7 +750,7 @@ Yes — that's the recommended path for coding agents: `npx -y mcp-excalidraw-se
 
 ### Can the MCP client and canvas run on different machines?
 
-Yes, if the MCP process can reach the canvas server. Keep the MCP process on the machine that launches it and set `EXPRESS_SERVER_URL` to that canvas location. The canvas HTTP/WebSocket URL is not an MCP endpoint; for an HTTP-only MCP client, configure a separate stdio-to-HTTP bridge. See [Remote Canvas and HTTP-Only MCP Clients](#remote-canvas-and-http-only-mcp-clients) for a loopback-preserving SSH tunnel and matching JSON configuration.
+Yes. For stdio MCP clients, keep the MCP process on the machine that launches it and set `EXPRESS_SERVER_URL` to the canvas location (using an SSH tunnel to keep the canvas on loopback). For HTTP-capable MCP clients, run the canvas server with `ENABLE_MCP_HTTP=true` (or use `Dockerfile.all-in-one` / `docker compose --profile all-in-one up`) and connect to `/mcp` over a trusted network or HTTPS reverse proxy. See [Remote Canvas and HTTP-Only MCP Clients](#remote-canvas-and-http-only-mcp-clients).
 
 ## Troubleshooting
 

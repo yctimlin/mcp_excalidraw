@@ -1506,6 +1506,8 @@ app.get('/', (req: Request, res: Response) => {
   });
 });
 
+let mcpHttpActive = false;
+
 // Health check endpoint
 app.get('/health', (req: Request, res: Response) => {
   res.json({
@@ -1517,6 +1519,7 @@ app.get('/health', (req: Request, res: Response) => {
     // the number of browser tabs that can render on request
     renderers: { node: true, browser: clients.size },
     ...(durableStatePath() ? { durable_state_enabled: true } : {}),
+    ...(mcpHttpActive ? { mcp_http_enabled: true } : {}),
     // Identity for `stop`: it must only ever signal a process that both
     // identifies as this service AND self-reports its pid — never a pid
     // from a stale pidfile or an unrelated app squatting on the port.
@@ -1540,8 +1543,22 @@ app.get('/api/sync/status', (req: Request, res: Response) => {
   });
 });
 
+// Populated lazily inside startServer() only when ENABLE_MCP_HTTP=true so the
+// slim canvas-only Docker image (which omits @modelcontextprotocol/*) never
+// loads the MCP SDK.
+const mcpRouter = express.Router();
+app.use(mcpRouter);
+
 // Error handling middleware
-app.use((err: Error, req: Request, res: Response, next: NextFunction) => {
+app.use((err: Error & { status?: number }, req: Request, res: Response, next: NextFunction) => {
+  if (mcpHttpActive && req.path === '/mcp' && err instanceof SyntaxError && err.status === 400) {
+    res.status(400).json({
+      jsonrpc: '2.0',
+      error: { code: -32700, message: 'Parse error: the request body is not valid JSON' },
+      id: null,
+    });
+    return;
+  }
   logger.error('Unhandled error:', err);
   res.status(500).json({
     success: false,
@@ -1641,6 +1658,34 @@ async function startServer(): Promise<void> {
     }
   }
 
+  const enableMcpHttp = process.env.ENABLE_MCP_HTTP === 'true';
+  let closeMcpHttp: (() => Promise<void>) | null = null;
+  if (enableMcpHttp) {
+    // Point in-process MCP tools at this canvas server unless the caller
+    // configured a different target, before core/config.ts is evaluated.
+    if (!process.env.EXPRESS_SERVER_URL) {
+      const selfHost = HOST === '0.0.0.0'
+        ? '127.0.0.1'
+        : HOST === '::'
+          ? '::1'
+          : HOST;
+      process.env.EXPRESS_SERVER_URL = `http://${formatHostForUrl(selfHost)}:${PORT}`;
+    }
+    if (process.env.EXCALIDRAW_NO_AUTOSTART === undefined) {
+      process.env.EXCALIDRAW_NO_AUTOSTART = '1';
+    }
+
+    const { createMcpHttpMiddleware } = await import('./core/mcp-http.js');
+    const mounted = createMcpHttpMiddleware({
+      bindHost: HOST,
+      allowedHostsEnv: process.env.MCP_ALLOWED_HOSTS,
+      allowedOriginsEnv: process.env.MCP_ALLOWED_ORIGINS,
+    });
+    mcpRouter.all('/mcp', mounted.middleware);
+    closeMcpHttp = mounted.close;
+    mcpHttpActive = true;
+  }
+
   // The pidfile identifies the listening process for CLI lifecycle commands.
   // The data-directory lock independently protects durable-state ownership.
   let ownsPidFile = false;
@@ -1649,6 +1694,9 @@ async function startServer(): Promise<void> {
     const hostForUrl = formatHostForUrl(HOST);
     logger.info(`POC server running on http://${hostForUrl}:${PORT}`);
     logger.info(`WebSocket server running on ws://${hostForUrl}:${PORT}`);
+    if (mcpHttpActive) {
+      logger.info(`MCP Streamable HTTP endpoint running on http://${hostForUrl}:${PORT}/mcp`);
+    }
 
     // Written only after listen succeeds so stale files can't shadow a
     // server that never came up; lets `excalidraw-canvas stop` find us.
@@ -1659,6 +1707,11 @@ async function startServer(): Promise<void> {
   const shutdown = (signal: NodeJS.Signals): void => {
     logger.info(`Received ${signal}, shutting down canvas server`);
     if (ownsPidFile) removePidFile(PORT);
+    if (closeMcpHttp) {
+      void closeMcpHttp().catch(error => {
+        logger.warn('Failed to close MCP HTTP handler:', error);
+      });
+    }
     server.close(() => {
       releaseDurableStateLockSafely();
       process.exit(0);

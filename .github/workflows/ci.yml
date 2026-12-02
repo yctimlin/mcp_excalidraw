@@ -40,6 +40,9 @@ jobs:
       - name: Run MCP stdio wire tests
         run: node scripts/check-mcp-stdio.mjs
 
+      - name: Run MCP Streamable HTTP wire tests
+        run: node scripts/check-mcp-http.mjs
+
       - name: Run headless renderer checks
         run: node scripts/check-render.mjs
 
