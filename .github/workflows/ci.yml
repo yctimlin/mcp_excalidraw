@@ -55,6 +55,9 @@ jobs:
       - name: Run file path containment checks
         run: node scripts/check-file-paths.mjs
 
+      - name: Run Obsidian import checks
+        run: node scripts/check-obsidian-md.mjs
+
       - name: Install Chromium for canvas regression tests
         run: npx playwright install --with-deps chromium
 

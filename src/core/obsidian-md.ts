@@ -136,6 +136,9 @@ export function extractSceneJsonFromObsidianMd(md: string): string {
 
 // lz-string decompressFromBase64 (pieroxy/lz-string, MIT), inlined to keep
 // the package dependency-free.
+// Same output cap as PNG scene inflation in png-scene.ts. Checked while the
+// string is built, so a small compressed-json block cannot expand without bound.
+const MAX_SCENE_BYTES = 10 * 1024 * 1024;
 const keyStrBase64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=';
 const f = String.fromCharCode;
 
@@ -157,6 +160,14 @@ function _decompress(
   let w: string;
   let c: number;
   const result: string[] = [];
+  let outputBytes = 0;
+  const push = (chunk: string): void => {
+    outputBytes += Buffer.byteLength(chunk);
+    if (outputBytes > MAX_SCENE_BYTES) {
+      throw new Error('Decompressed Drawing block exceeds the 10 MiB import limit');
+    }
+    result.push(chunk);
+  };
   const data = { val: getNextValue(0), position: resetValue, index: 1 };
 
   const readBits = (n: number): number => {
@@ -191,7 +202,7 @@ function _decompress(
   }
   dictionary[3] = first;
   w = first;
-  result.push(first);
+  push(first);
   while (true) {
     if (data.index > length) return '';
     switch ((c = readBits(numBits))) {
@@ -219,7 +230,7 @@ function _decompress(
     } else {
       return null;
     }
-    result.push(entry);
+    push(entry);
     dictionary[dictSize++] = w + entry.charAt(0);
     enlargeIn--;
     w = entry;
