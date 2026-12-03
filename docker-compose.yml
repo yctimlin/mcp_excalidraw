@@ -3,13 +3,43 @@ version: '3.8'
 # Docker Compose for MCP Excalidraw
 #
 # Usage scenarios:
-# 1. Canvas only:       docker-compose up canvas
-# 2. MCP only:          docker-compose up mcp (requires canvas running elsewhere)
-# 3. Both:              docker-compose --profile full up
+# 1. All-in-one (Canvas + Streamable HTTP MCP at /mcp on :3000):
+#                       docker compose --profile all-in-one up
+# 2. Canvas only:       docker compose up canvas
+# 3. MCP only (stdio):  docker compose --profile full up mcp (requires canvas running elsewhere)
+# 4. Separate pair:     docker compose --profile full up
 #
-# Most common: Run canvas locally, MCP via Claude Desktop config
+# Most common: Run all-in-one for HTTP MCP clients, or canvas locally + stdio MCP via Claude Desktop
 
 services:
+  # All-in-one server - Canvas UI, REST/WebSocket API, and Streamable HTTP MCP (/mcp)
+  all-in-one:
+    build:
+      context: .
+      dockerfile: Dockerfile.all-in-one
+    image: mcp-excalidraw-all-in-one:latest
+    container_name: mcp-excalidraw-all-in-one
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - HOST=0.0.0.0
+      - ENABLE_MCP_HTTP=true
+      - ENABLE_CANVAS_SYNC=true
+      - DEBUG=false
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:3000/health', (r) => { let b=''; r.on('data', c => b += c); r.on('end', () => { try { const j = JSON.parse(b); process.exit(r.statusCode === 200 && j.mcp_http_enabled === true ? 0 : 1); } catch { process.exit(1); } }); }).on('error', () => process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    networks:
+      - mcp-network
+    profiles:
+      - all-in-one
+
   # Canvas server (optional) - Visual UI and REST API
   canvas:
     build:
