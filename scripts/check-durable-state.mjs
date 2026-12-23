@@ -567,6 +567,29 @@ try {
   await stopCanvas(staleLockServer);
   assert.equal(existsSync(staleLockPath), false);
 
+  // In a container the server gets the same PID on every start, so the lock an
+  // unclean stop leaves behind can name the new process itself.
+  const ownPidLockDirectory = join(fixtureRoot, 'own pid lock');
+  const ownPidLockPath = join(ownPidLockDirectory, 'canvas-state.lock');
+  const ownPidLockToken = '00000000-0000-4000-8000-000000000004';
+  const ownPidPreloadPath = join(fixtureRoot, 'leave-own-pid-lock.mjs');
+  writeFileSync(ownPidPreloadPath, `
+    import { mkdirSync, writeFileSync } from 'node:fs';
+    mkdirSync(${JSON.stringify(ownPidLockPath)}, { recursive: true, mode: 0o700 });
+    writeFileSync(
+      ${JSON.stringify(join(ownPidLockPath, `owner-${ownPidLockToken}.json`))},
+      JSON.stringify({ pid: process.pid, token: '${ownPidLockToken}' }),
+      { mode: 0o600 },
+    );
+  `);
+  const ownPidLockServer = spawnCanvas(ownPidLockDirectory, firstPort + 20, ownPidPreloadPath);
+  try {
+    await waitForHealth(ownPidLockServer);
+  } finally {
+    await stopCanvas(ownPidLockServer);
+  }
+  assert.equal(existsSync(ownPidLockPath), false);
+
   const emptyLockDirectory = join(fixtureRoot, 'empty lock shell');
   const emptyLockPath = join(emptyLockDirectory, 'canvas-state.lock');
   mkdirSync(emptyLockPath, { recursive: true, mode: 0o700 });
