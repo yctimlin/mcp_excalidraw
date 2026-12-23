@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Excalidraw POC - Backend API Integration</title>
+    <title>Excalidraw Canvas</title>
     <style>
         body {
             margin: 0;
@@ -18,29 +18,6 @@
             height: 100vh;
         }
 
-        .header {
-            background: #fff;
-            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
-            padding: 10px 20px;
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            flex-wrap: wrap;
-            gap: 10px;
-        }
-        
-        .header h1 {
-            margin: 0;
-            color: #333;
-            font-size: 24px;
-        }
-        
-        .controls {
-            display: flex;
-            gap: 10px;
-            flex-wrap: wrap;
-        }
-        
         button {
             padding: 8px 16px;
             border: none;
@@ -49,33 +26,66 @@
             font-size: 14px;
             transition: background-color 0.2s;
         }
-        
-        .btn-primary {
-            background-color: #007bff;
-            color: white;
-        }
-        
-        .btn-primary:hover {
-            background-color: #0056b3;
-        }
-        
+
         .btn-secondary {
             background-color: #6c757d;
             color: white;
         }
-        
+
         .btn-secondary:hover {
             background-color: #545b62;
         }
-        
-        .status {
+
+        /* Canvas server toolbar, shown in Excalidraw's top-right slot */
+        .canvas-toolbar {
             display: flex;
             align-items: center;
-            gap: 8px;
-            font-size: 14px;
+            gap: 2px;
+            padding: 0 4px 0 10px;
+            height: var(--lg-button-size, 2.25rem);
+            background: var(--island-bg-color, #fff);
+            box-shadow: var(--shadow-island, 0 1px 4px rgba(0,0,0,0.15));
+            border-radius: var(--border-radius-lg, 8px);
         }
-        
+
+        .canvas-toolbar .status-dot {
+            margin-right: 4px;
+        }
+
+        .toolbar-btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 2rem;
+            height: 2rem;
+            padding: 0;
+            background: transparent;
+            color: var(--icon-fill-color, #1b1b1f);
+            border-radius: var(--border-radius-md, 6px);
+        }
+
+        .toolbar-btn:hover:not(:disabled) {
+            background: var(--button-hover-bg, #f1f0ff);
+        }
+
+        .toolbar-btn:focus-visible {
+            outline: 2px solid var(--color-primary, #6965db);
+            outline-offset: 1px;
+        }
+
+        .toolbar-btn-danger:hover:not(:disabled) {
+            color: #e03131;
+        }
+
+        .toolbar-btn.sync-syncing svg {
+            animation: spin 1s linear infinite;
+        }
+
+        .toolbar-btn.sync-success { color: #2f9e44; }
+        .toolbar-btn.sync-error { color: #e03131; }
+
         .status-dot {
+            flex: none;
             width: 8px;
             height: 8px;
             border-radius: 50%;
@@ -112,66 +122,14 @@
             opacity: 0.55;
         }
         
-        /* Sync Controls Styles */
-        .sync-controls {
-            display: flex;
-            align-items: center;
-            gap: 10px;
-        }
-
-        .btn-loading {
-            position: relative;
-        }
-
-        .spinner {
-            display: inline-block;
-            width: 12px;
-            height: 12px;
-            border: 2px solid #ffffff40;
-            border-top: 2px solid #ffffff;
-            border-radius: 50%;
-            animation: spin 1s linear infinite;
-            margin-right: 5px;
-        }
-
         @keyframes spin {
             0% { transform: rotate(0deg); }
             100% { transform: rotate(360deg); }
         }
 
-        .sync-status {
-            font-size: 12px;
-            min-width: 100px;
-        }
-
-        .sync-success {
-            color: #4caf50;
-        }
-
-        .sync-error {
-            color: #f44336;
-        }
-
-        .sync-time {
-            color: #666;
-        }
-
         .app[data-theme="dark"] {
             background-color: #121212;
             color: #e3e3e8;
-        }
-
-        .app[data-theme="dark"] .header {
-            background: #232329;
-            box-shadow: 0 2px 4px rgba(0, 0, 0, 0.4);
-        }
-
-        .app[data-theme="dark"] .header h1 {
-            color: #e3e3e8;
-        }
-
-        .app[data-theme="dark"] .sync-time {
-            color: #9a9aa5;
         }
 
     </style>

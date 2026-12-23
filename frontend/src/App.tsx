@@ -18,6 +18,7 @@ import type {
 import { convertMermaidToExcalidraw, DEFAULT_MERMAID_CONFIG } from './utils/mermaidConverter'
 import { cleanElementForExcalidraw, prepareServerScene, assertScenePreserved } from './utils/scene'
 import { preloadCanvasFonts } from './utils/fonts'
+import { CanvasToolbar } from './CanvasToolbar'
 import type { ServerElement } from './utils/scene'
 import type { MermaidConfig } from '@excalidraw/mermaid-to-excalidraw'
 
@@ -124,6 +125,7 @@ const SCENE_MUTATIONS = new Set([
 ]);
 // Excalidraw hides its theme toggle once the theme prop is set.
 const UI_OPTIONS = { canvasActions: { toggleTheme: true } };
+
 
 function App(): JSX.Element {
   const [excalidrawAPI, setExcalidrawAPI] = useState<ExcalidrawAPIRefValue | null>(null)
@@ -895,6 +897,7 @@ function App(): JSX.Element {
 
   const clearCanvas = async (): Promise<void> => {
     if (!canSyncScene()) return
+    if (!window.confirm('Clear the canvas? This deletes every element for all viewers.')) return
     const generation = pauseSceneSync()
     try {
       const response = await fetch('/api/elements/clear', {
@@ -909,47 +912,28 @@ function App(): JSX.Element {
     }
   }
 
+  const syncDisabled = syncStatus === 'syncing' || !excalidrawAPI || !isConnected || sceneLoadStatus !== 'ready'
+  const clearDisabled = !isConnected || sceneLoadStatus !== 'ready'
+
+  const syncLabel = syncStatus === 'syncing' ? 'Syncing…'
+    : syncStatus === 'success' ? 'Synced'
+    : syncStatus === 'error' ? 'Sync failed'
+    : lastSyncTime ? `Last sync: ${formatSyncTime(lastSyncTime)}` : 'Not synced yet'
+
+  const renderTopRightUI = (): JSX.Element => (
+    <CanvasToolbar
+      isConnected={isConnected}
+      syncStatus={syncStatus}
+      syncLabel={syncLabel}
+      syncDisabled={syncDisabled}
+      clearDisabled={clearDisabled}
+      onSync={() => void syncToBackend()}
+      onClear={() => void clearCanvas()}
+    />
+  )
+
   return (
     <div className="app" data-theme={theme}>
-      {/* Header */}
-      <div className="header">
-        <h1>Excalidraw Canvas</h1>
-        <div className="controls">
-          <div className="status">
-            <div className={`status-dot ${isConnected ? 'status-connected' : 'status-disconnected'}`}></div>
-            <span>{isConnected ? 'Connected' : 'Disconnected'}</span>
-          </div>
-
-          {/* Sync Controls */}
-          <div className="sync-controls">
-            <button
-              className={`btn-primary ${syncStatus === 'syncing' ? 'btn-loading' : ''}`}
-              onClick={() => void syncToBackend()}
-              disabled={syncStatus === 'syncing' || !excalidrawAPI || !isConnected || sceneLoadStatus !== 'ready'}
-            >
-              {syncStatus === 'syncing' && <span className="spinner"></span>}
-              {syncStatus === 'syncing' ? 'Syncing...' : 'Sync to Backend'}
-            </button>
-
-            {/* Sync Status */}
-            <div className="sync-status">
-              {syncStatus === 'success' && (
-                <span className="sync-success">✅ Synced</span>
-              )}
-              {syncStatus === 'error' && (
-                <span className="sync-error">❌ Sync Failed</span>
-              )}
-              {lastSyncTime && syncStatus === 'idle' && (
-                <span className="sync-time">
-                  Last sync: {formatSyncTime(lastSyncTime)}
-                </span>
-              )}
-            </div>
-          </div>
-
-          <button className="btn-secondary" onClick={clearCanvas} disabled={!isConnected || sceneLoadStatus !== 'ready'}>Clear Canvas</button>
-        </div>
-      </div>
 
       {sceneLoadStatus !== 'ready' && (
         <div className="scene-load-status" role={sceneLoadStatus === 'failed' ? 'alert' : 'status'}>
@@ -978,6 +962,7 @@ function App(): JSX.Element {
             // omits the theme and no theme prop is set (e.g. copy element link).
             theme={theme}
             UIOptions={UI_OPTIONS}
+            renderTopRightUI={renderTopRightUI}
             viewModeEnabled={sceneLoadStatus !== 'ready'}
             excalidrawAPI={(api: ExcalidrawAPIRefValue) => setExcalidrawAPI(api)}
             onChange={(_elements, appState) => {
