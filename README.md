@@ -607,7 +607,7 @@ curl http://127.0.0.1:3000/health
 
 ### Regression Checks
 
-`npm test` builds the server and runs seven suites, each also available on its own:
+`npm test` builds the server and runs eight suites, each also available on its own:
 
 ```bash
 npm test
@@ -618,6 +618,7 @@ npm run test:state    # atomic import and snapshot restore, sync validation
 npm run test:durable  # restart recovery, checkpoint failures, directory ownership
 npm run test:share    # default and self-hosted share targets
 npm run test:paths    # MCP file containment, symlinks, allowed file types
+npm run test:obsidian # Obsidian .excalidraw.md import, including the 10 MiB lz-string cap
 ```
 
 ### Canvas Browser Regression Tests
