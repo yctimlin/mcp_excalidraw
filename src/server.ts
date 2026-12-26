@@ -492,15 +492,17 @@ app.put('/api/elements/:id', (req: Request, res: Response) => {
       }
     }
 
-    // Moving/resizing a shape must drag its bound arrows along. Keep the
-    // element update and every in-place arrow reroute in one durable mutation.
+    // Keep the element, its bound text and its connectors in one checkpoint.
     const geometryChanged = ['x', 'y', 'width', 'height']
       .some(key => Object.prototype.hasOwnProperty.call(body, key));
-    const reroutedArrows = commitCanvasMutation(() => {
+    const changed = commitCanvasMutation(() => {
       elements.set(id, updatedElement);
-      return geometryChanged && updatedElement.type !== 'arrow' && updatedElement.type !== 'line'
-        ? rerouteBoundArrows(id)
-        : [];
+      const related: ServerElement[] = [];
+      updateBoundText(existingElement, updatedElement, related, updates.label?.text ?? updates.text);
+      if (geometryChanged && updatedElement.type !== 'arrow' && updatedElement.type !== 'line') {
+        rerouteBoundArrows(id, related);
+      }
+      return related;
     });
 
     // Publish only after the complete mutation has been checkpointed.
@@ -509,8 +511,8 @@ app.put('/api/elements/:id', (req: Request, res: Response) => {
       element: updatedElement
     };
     broadcast(message);
-    for (const arrow of reroutedArrows) {
-      broadcast({ type: 'element_updated', element: arrow } as ElementUpdatedMessage);
+    for (const element of changed) {
+      broadcast({ type: 'element_updated', element } as ElementUpdatedMessage);
     }
 
     res.json({
@@ -741,21 +743,27 @@ function resolveArrowBindings(batchElements: ServerElement[], includeExisting = 
     });
   }
 
-  for (const el of batchElements) {
+  // Only shorthand refs need routing on creation. Importing native bindings
+  // must preserve the original points until an endpoint actually moves.
+  routeArrows(batchElements.filter(el => el.start || el.end), elementMap);
+}
+
+function routeArrows(arrows: ServerElement[], elementMap: ReadonlyMap<string, ServerElement>): void {
+  for (const el of arrows) {
     if (el.type !== 'arrow' && el.type !== 'line') continue;
-    const startRef = (el as any).start as { id: string } | undefined;
-    const endRef = (el as any).end as { id: string } | undefined;
-
-    if (!startRef && !endRef) continue;
-
-    const startEl = startRef ? elementMap.get(startRef.id) : undefined;
-    const endEl = endRef ? elementMap.get(endRef.id) : undefined;
+    const startId = el.start?.id ?? el.startBinding?.elementId;
+    const endId = el.end?.id ?? el.endBinding?.elementId;
+    const startEl = startId ? elementMap.get(startId) : undefined;
+    const endEl = endId ? elementMap.get(endId) : undefined;
 
     // Waypoints the caller gave (anything between the first and last point) are kept
     // where they were put. Only the two ends are re-anchored, each facing the waypoint
     // next to it instead of the other shape. With no waypoints this is the edge-to-edge
     // line it has always been.
-    const given = Array.isArray(el.points) && el.points.length > 2
+    // A two-point native arrow may have only one binding. Keep its free
+    // endpoint in place instead of using the default for a new arrow.
+    const keepFreeEnd = (el.startBinding || el.endBinding) && (!startEl || !endEl);
+    const given = Array.isArray(el.points) && (el.points.length > 2 || (keepFreeEnd && el.points.length === 2))
       ? (el.points as number[][]).map(([px, py]) => ({ x: el.x + (px ?? 0), y: el.y + (py ?? 0) }))
       : null;
     const waypoints = given ? given.slice(1, -1) : [];
@@ -813,23 +821,48 @@ function resolveArrowBindings(batchElements: ServerElement[], includeExisting = 
   }
 }
 
-// After a shape's geometry changes, recompute every arrow bound to it so the
-// visual connection follows the shape — bindings are otherwise only resolved
-// at creation time, which left arrows floating at stale coordinates when
-// update/align/distribute moved their endpoints. Returns the re-routed arrows.
-function rerouteBoundArrows(movedId: string): ServerElement[] {
-  const rerouted: ServerElement[] = [];
+// Move an imported label by its container's displacement, keeping any
+// custom offset, style and ID. Arrow labels follow the midpoint used by export.
+function labelAnchor(el: ServerElement): [number, number] {
+  const last = (el.type === 'arrow' || el.type === 'line') && Array.isArray(el.points)
+    ? el.points.at(-1) : undefined;
+  return [el.x + (last?.[0] ?? el.width ?? 0) / 2, el.y + (last?.[1] ?? el.height ?? 0) / 2];
+}
+
+function updateBoundText(before: ServerElement, after: ServerElement, changed: ServerElement[], text?: string): void {
+  const ref = after.boundElements?.find(b => b.type === 'text');
+  const label = ref && elements.get(ref.id);
+  if (label?.type !== 'text' || label.containerId !== after.id) return;
+
+  const [oldX, oldY] = labelAnchor(before);
+  const [newX, newY] = labelAnchor(after);
+  if (text === undefined && oldX === newX && oldY === newY) return;
+  if (text !== undefined) {
+    // The existing text element owns the content. A second shorthand
+    // label would overwrite later edits when the canvas renders the scene.
+    delete after.label;
+    delete after.text;
+    label.text = label.originalText = text;
+  }
+  label.x += newX - oldX;
+  label.y += newY - oldY;
+  label.updatedAt = after.updatedAt;
+  label.version = (label.version || 0) + 1;
+  changed.push(label);
+}
+
+function rerouteBoundArrows(movedId: string, changed: ServerElement[]): void {
   elements.forEach(el => {
     if (el.type !== 'arrow' && el.type !== 'line') return;
-    const startRef = (el as any).start as { id: string } | undefined;
-    const endRef = (el as any).end as { id: string } | undefined;
-    if (startRef?.id !== movedId && endRef?.id !== movedId) return;
-    resolveArrowBindings([el]);
+    if ((el.start?.id ?? el.startBinding?.elementId) !== movedId &&
+        (el.end?.id ?? el.endBinding?.elementId) !== movedId) return;
+    const before = { ...el };
+    routeArrows([el], elements);
     el.updatedAt = new Date().toISOString();
     el.version = (el.version || 0) + 1;
-    rerouted.push(el);
+    changed.push(el);
+    updateBoundText(before, el, changed);
   });
-  return rerouted;
 }
 
 // Batch create elements
