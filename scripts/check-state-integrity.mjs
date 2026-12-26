@@ -211,6 +211,59 @@ async function checkBoundArrowsKeepWaypoints() {
   assert((await byId()).get('plain').points.length === 4, 'an update with waypoints dropped them');
 }
 
+async function checkImportedBindings(callTool, importScene, buildSceneFile) {
+  await request('/api/elements/clear', { method: 'DELETE' });
+  const created = await callTool('batch_create_elements', { elements: [
+    { id: 'a', type: 'rectangle', x: 0, y: 0, width: 160, height: 80, text: 'Old' },
+    { id: 'b', type: 'rectangle', x: 300, y: 0, width: 160, height: 80, text: 'B' },
+    { id: 'ab', type: 'arrow', x: 0, y: 0, startElementId: 'a', endElementId: 'b', text: 'link' },
+  ] });
+  assert(!created.isError, 'failed to seed the diagram');
+  const before = (await buildSceneFile()).scene;
+  const edit = async () => {
+    for (const patch of [{ id: 'a', text: 'New' }, { id: 'b', y: 200 }]) {
+      const result = await callTool('update_element', patch);
+      assert(!result.isError, `failed to update ${patch.id}`);
+    }
+    const { scene } = await buildSceneFile();
+    assert(scene.elements.length === before.elements.length, 'an update added or lost elements');
+    return new Map(scene.elements.map(el => [el.id, el]));
+  };
+
+  const direct = await edit();
+  await importScene({ data: JSON.stringify(before), mode: 'replace' });
+  assert(JSON.stringify((await buildSceneFile()).scene) === JSON.stringify(before), 'import alone changed the scene');
+  const imported = await edit();
+  const label = imported.get('a-label');
+  assert(label.text === 'New' && label.originalText === 'New', 'the imported label still has its old text');
+  for (const id of ['b-label', 'ab', 'ab-label']) {
+    const actual = imported.get(id);
+    const expected = direct.get(id);
+    assert(actual.x === expected.x && actual.y === expected.y &&
+      JSON.stringify(actual.points) === JSON.stringify(expected.points), `${id} did not follow the moved shape after import`);
+  }
+}
+
+async function checkNativeBindings(importScene) {
+  const scene = [
+    { id: 'box', type: 'rectangle', x: 0, y: 0, width: 160, height: 80,
+      boundElements: [{ id: 'caption', type: 'text' }, { id: 'out', type: 'arrow' }] },
+    { id: 'caption', type: 'text', containerId: 'box', x: 15, y: 23, text: 'Title', fontSize: 18 },
+    { id: 'out', type: 'arrow', x: 168, y: 40, points: [[0, 0], [120, 0]],
+      startBinding: { elementId: 'box', focus: 0, gap: 8 }, endBinding: null },
+  ];
+  await importScene({ data: JSON.stringify(scene), mode: 'replace' });
+  await request('/api/elements/box', { method: 'PUT', ...json({ y: 100, label: { text: 'Changed' } }) });
+  const stored = new Map((await request('/api/elements')).body.elements.map(el => [el.id, el]));
+  const caption = stored.get('caption');
+  assert(caption.text === 'Changed' && caption.fontSize === 18 && caption.x === 15 && caption.y === 123,
+    'updating a native label lost its identity, style or offset');
+  const arrow = stored.get('out');
+  const [dx, dy] = arrow.points[1];
+  assert(arrow.y !== 40 && Math.abs(arrow.x + dx - 288) < 0.01 && Math.abs(arrow.y + dy - 40) < 0.01,
+    'moving the bound end of an imported arrow moved its free end');
+}
+
 function runCli(args) {
   return new Promise(resolve => {
     const cli = spawn(process.execPath, [join(repoRoot, 'dist', 'bin.js'), ...args], {
@@ -330,7 +383,7 @@ child.stderr.on('data', chunk => { output += chunk.toString(); });
 
 try {
   await waitForHealth(child, () => output.trim());
-  const { importScene } = await import('../dist/core/scene-io.js');
+  const { importScene, buildSceneFile } = await import('../dist/core/scene-io.js');
   const { callExcalidrawTool } = await import('../dist/core/mcp-dispatch.js');
 
   const checks = [
@@ -339,6 +392,8 @@ try {
     ['sync input is validated before use', checkSyncValidatesBeforeUse],
     ['saved snapshots are immutable', checkSnapshotsAreImmutable],
     ['bound arrows keep the waypoints they were given', checkBoundArrowsKeepWaypoints],
+    ['imported labels and arrows follow updates', () => checkImportedBindings(callExcalidrawTool, importScene, buildSceneFile)],
+    ['native labels keep their offsets and unbound endpoints stay put', () => checkNativeBindings(importScene)],
     ['CLI snapshot restore is atomic and keeps frames', checkCliSnapshotRestore],
     ['MCP snapshot restore is atomic and keeps frames', () => checkMcpSnapshotRestore(callExcalidrawTool)],
   ];
