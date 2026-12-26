@@ -1,4 +1,6 @@
 import { ServerElement, normalizeFontFamily } from '../types.js';
+import { getFontEntry } from './render/fonts.js';
+import { measureTextWidth } from './render/text-metrics.js';
 
 // Expand the server's agent-friendly element format into real Excalidraw
 // elements: strip server metadata, add Excalidraw defaults, generate bound
@@ -206,40 +208,40 @@ export function expandElementsForExport(
         { type: 'text', id: textId }
       ];
 
-      // Compute text position: centered in shape, or at arrow midpoint
-      let textX: number, textY: number, textW: number, textH: number;
       const isArrow = el.type === 'arrow' || el.type === 'line';
+      const fontSize = rest.fontSize ?? (isArrow ? 14 : 16);
+      const fontFamily = normalizeFontFamily(rest.fontFamily) ?? 1;
+      const lineHeight = 1.25;
 
+      // Size the box to the text. Excalidraw draws from the top of the box and
+      // interrupts an arrow's line behind it, so a loose box shifts the label
+      // or hides a short arrow.
+      const lines = String(labelText).split('\n');
+      const font = `${fontSize}px ${getFontEntry(fontFamily).family}`;
+      const textW = Math.ceil(Math.max(...lines.map(line => measureTextWidth(line, font))));
+      const textH = lines.length * fontSize * lineHeight;
+
+      // Compute text position: centered in shape, or at arrow midpoint
+      let centerX: number, centerY: number;
       if (isArrow) {
-        // Position at midpoint of arrow path
         const pts = base.points || [[0, 0], [100, 0]];
         const lastPt = pts[pts.length - 1];
-        const midX = base.x + (lastPt[0] / 2);
-        const midY = base.y + (lastPt[1] / 2);
-        const labelW = Math.max(labelText.length * 10, 60);
-        textX = midX - labelW / 2;
-        textY = midY - 12;
-        textW = labelW;
-        textH = 24;
+        centerX = base.x + lastPt[0] / 2;
+        centerY = base.y + lastPt[1] / 2;
       } else {
-        // Center inside shape container
-        const containerW = base.width ?? 160;
-        const containerH = base.height ?? 80;
-        textX = base.x + 10;
-        textY = base.y + containerH / 4;
-        textW = containerW - 20;
-        textH = containerH / 2;
+        centerX = base.x + base.width / 2;
+        centerY = base.y + base.height / 2;
       }
 
       boundTextElements.push({
         id: textId,
         type: 'text',
-        x: textX,
-        y: textY,
+        x: centerX - textW / 2,
+        y: centerY - textH / 2,
         width: textW,
         height: textH,
         angle: 0,
-        strokeColor: isArrow ? '#1e1e1e' : base.strokeColor,
+        strokeColor: base.strokeColor,
         backgroundColor: 'transparent',
         fillStyle: 'solid',
         strokeWidth: 1,
@@ -259,12 +261,12 @@ export function expandElementsForExport(
         locked: false,
         text: labelText,
         originalText: labelText,
-        fontSize: isArrow ? 14 : (rest.fontSize ?? 16),
-        fontFamily: normalizeFontFamily(rest.fontFamily) ?? 1,
+        fontSize,
+        fontFamily,
         textAlign: 'center',
         verticalAlign: 'middle',
         autoResize: true,
-        lineHeight: 1.25,
+        lineHeight,
         containerId: base.id
       });
     }

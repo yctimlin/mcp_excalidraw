@@ -262,6 +262,28 @@ await check('export: free text is left/top aligned, shape labels stay centred', 
   assert.equal(label.textAlign, 'center');
 });
 
+// What the canvas shows for the same elements: the size and colour that were
+// sent, in a box that fits the text and is centred on the shape or arrow.
+await check('export: labels keep their size and colour, centred in a box that fits', async () => {
+  const elements = expandElementsForExport([
+    { id: 'a', type: 'rectangle', x: 0, y: 0, width: 160, height: 120, text: 'A', fontSize: 20 },
+    { id: 'tall', type: 'ellipse', x: 0, y: 200, width: 160, height: 400, text: 'one\ntwo', fontSize: 20 },
+    { id: 'ab', type: 'arrow', x: 160, y: 60, width: 60, height: 0, points: [[0, 0], [60, 0]],
+      text: 'sends', fontSize: 20, strokeColor: '#e03131' }
+  ], { deterministic: true });
+  const label = id => elements.find(e => e.id === `${id}-label`);
+  const centre = e => [e.x + e.width / 2, e.y + e.height / 2];
+
+  assert.equal(label('ab').fontSize, 20, 'arrow label font size');
+  assert.equal(label('ab').strokeColor, '#e03131', 'arrow label colour');
+  assert.ok(label('ab').width < 60, `arrow label leaves some of a 60px arrow (${label('ab').width}px)`);
+  assert.deepEqual(centre(label('ab')), [190, 60], 'arrow label centre');
+  assert.equal(label('a').height, 25, 'one line of 20px text');
+  assert.deepEqual(centre(label('a')), [80, 60], 'shape label centre');
+  assert.equal(label('tall').height, 50, 'two lines of 20px text');
+  assert.deepEqual(centre(label('tall')), [80, 400], 'two-line label centre');
+});
+
 await check('export: a re-exported scene renders from its file', async () => {
   const elements = expandElementsForExport(exportSource, { deterministic: true });
   const result = await renderScene({ elements, files: {} }, { format: 'svg' });
