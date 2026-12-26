@@ -171,7 +171,7 @@ export function expandElementsForExport(
     // by rerouteBoundArrows), so synthesize live bindings from the refs —
     // otherwise arrows don't stick to shapes when moved in Excalidraw.
     if (el.type === 'arrow' || el.type === 'line') {
-      base.points = rest.points ?? [[0, 0], [100, 0]];
+      base.points = rest.points ?? [[0, 0], [rest.width ?? 100, rest.height ?? 0]];
       base.lastCommittedPoint = null;
       if (rest.startBinding) {
         base.startBinding = { ...rest.startBinding, fixedPoint: rest.startBinding.fixedPoint ?? null };
@@ -212,7 +212,7 @@ export function expandElementsForExport(
 
       if (isArrow) {
         // Position at midpoint of arrow path
-        const pts = base.points || [[0, 0], [100, 0]];
+        const pts = base.points || [[0, 0], [rest.width ?? 100, rest.height ?? 0]];
         const lastPt = pts[pts.length - 1];
         const midX = base.x + (lastPt[0] / 2);
         const midY = base.y + (lastPt[1] / 2);

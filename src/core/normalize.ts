@@ -111,6 +111,9 @@ export function prepareElement(elementData: ElementInput): ServerElement {
   // For bound arrows without explicit points, set a default
   if ((startElementId || endElementId) && !elementProps.points) {
     (element as any).points = [[0, 0], [100, 0]];
+  } else if ((element.type === 'arrow' || element.type === 'line') && !elementProps.points) {
+    // Unbound lines and arrows: draw them from their width and height
+    element.points = [[0, 0], [element.width ?? 100, element.height ?? 0]];
   }
 
   // Convert text to label format for Excalidraw
