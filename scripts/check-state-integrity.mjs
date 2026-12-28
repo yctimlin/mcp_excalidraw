@@ -211,6 +211,31 @@ async function checkBoundArrowsKeepWaypoints() {
   assert((await byId()).get('plain').points.length === 4, 'an update with waypoints dropped them');
 }
 
+async function checkUnboundLinesKeepTheirSize(callTool, expandElementsForExport) {
+  await request('/api/elements/clear', { method: 'DELETE' });
+  const elements = [
+    { id: 'down', type: 'arrow', x: 100, y: 100, width: 0, height: 200 },
+    { id: 'diag', type: 'arrow', x: 200, y: 100, width: 300, height: 200 },
+    { id: 'line', type: 'line', x: 100, y: 350, width: 400, height: 0 },
+  ];
+  const expected = { down: [[0, 0], [0, 200]], diag: [[0, 0], [300, 200]], line: [[0, 0], [400, 0]] };
+  const pointsOf = list => JSON.stringify(Object.fromEntries(
+    list.filter(el => el.id in expected).map(el => [el.id, el.points ?? null]),
+  ));
+
+  // Created through MCP (and the CLI, which prepares elements the same way).
+  const result = await callTool('batch_create_elements', { elements });
+  assert(!result.isError, `batch create failed: ${JSON.stringify(result.content)}`);
+  const stored = (await request('/api/elements')).body.elements;
+  assert(pointsOf(stored) === JSON.stringify(expected),
+    `lines created without points were stored as ${pointsOf(stored)}`);
+
+  // Exported from a scene whose lines never got points.
+  const exported = expandElementsForExport(elements, { deterministic: true });
+  assert(pointsOf(exported) === JSON.stringify(expected),
+    `lines without points were exported as ${pointsOf(exported)}`);
+}
+
 function runCli(args) {
   return new Promise(resolve => {
     const cli = spawn(process.execPath, [join(repoRoot, 'dist', 'bin.js'), ...args], {
@@ -332,6 +357,7 @@ try {
   await waitForHealth(child, () => output.trim());
   const { importScene } = await import('../dist/core/scene-io.js');
   const { callExcalidrawTool } = await import('../dist/core/mcp-dispatch.js');
+  const { expandElementsForExport } = await import('../dist/core/expand-elements.js');
 
   const checks = [
     ['MCP queries preserve filter value types', () => checkMcpTypedFilters(callExcalidrawTool)],
@@ -339,6 +365,7 @@ try {
     ['sync input is validated before use', checkSyncValidatesBeforeUse],
     ['saved snapshots are immutable', checkSnapshotsAreImmutable],
     ['bound arrows keep the waypoints they were given', checkBoundArrowsKeepWaypoints],
+    ['unbound lines and arrows keep their width and height', () => checkUnboundLinesKeepTheirSize(callExcalidrawTool, expandElementsForExport)],
     ['CLI snapshot restore is atomic and keeps frames', checkCliSnapshotRestore],
     ['MCP snapshot restore is atomic and keeps frames', () => checkMcpSnapshotRestore(callExcalidrawTool)],
   ];
