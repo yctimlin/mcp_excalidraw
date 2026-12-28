@@ -134,6 +134,33 @@ async function checkSnapshotsAreImmutable() {
   );
 }
 
+async function checkFreeEndpoints(callTool, expandElementsForExport) {
+  await request('/api/elements/clear', { method: 'DELETE' });
+  const arrow = { type: 'arrow', x: 80, y: 80, startElementId: 'box' };
+  const result = await callTool('batch_create_elements', { elements: [
+    { id: 'box', type: 'rectangle', x: 0, y: 0, width: 160, height: 80 },
+    { ...arrow, id: 'size', width: 0, height: 120 },
+    { ...arrow, id: 'points', width: 90, height: 0, points: [[0, 0], [0, 120]] },
+    { ...arrow, id: 'fallback' },
+    { id: 'in', type: 'arrow', x: 80, y: 200, endElementId: 'box', points: [[0, 0], [0, -120]] },
+  ] });
+  assert(!result.isError, JSON.stringify(result.content));
+
+  for (const moved of [false, true]) {
+    if (moved) await request('/api/elements/box', { method: 'PUT', ...json({ x: 50 }) });
+    const stored = (await request('/api/elements')).body.elements;
+    for (const scene of [stored, expandElementsForExport(stored, { deterministic: true })]) {
+      for (const id of ['size', 'points', 'fallback', 'in']) {
+        const el = scene.find(e => e.id === id);
+        const [dx, dy] = id === 'in' ? el.points[0] : el.points.at(-1);
+        const [x, y] = id === 'fallback' ? [180, 80] : [80, 200];
+        assert(Math.abs(el.x + dx - x) < 0.001 && Math.abs(el.y + dy - y) < 0.001,
+          `${id}: expected free endpoint at ${x},${y}, got ${el.x + dx},${el.y + dy}`);
+      }
+    }
+  }
+}
+
 async function checkBoundArrowsKeepWaypoints() {
   await request('/api/elements/clear', { method: 'DELETE' });
   const from = { id: 'from', type: 'rectangle', x: 100, y: 100, width: 160, height: 44 };
@@ -364,6 +391,7 @@ try {
     ['replace imports are atomic', () => checkReplaceImportIsAtomic(importScene)],
     ['sync input is validated before use', checkSyncValidatesBeforeUse],
     ['saved snapshots are immutable', checkSnapshotsAreImmutable],
+    ['partially bound arrows keep their free endpoints', () => checkFreeEndpoints(callExcalidrawTool, expandElementsForExport)],
     ['bound arrows keep the waypoints they were given', checkBoundArrowsKeepWaypoints],
     ['unbound lines and arrows keep their width and height', () => checkUnboundLinesKeepTheirSize(callExcalidrawTool, expandElementsForExport)],
     ['CLI snapshot restore is atomic and keeps frames', checkCliSnapshotRestore],
