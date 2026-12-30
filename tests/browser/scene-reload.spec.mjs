@@ -596,3 +596,31 @@ test('clear shortcut asks first and keeps the scene when dismissed', async ({ pa
   await expect(page.getByText('repro-frame', { exact: true })).toBeVisible();
   expect(await serverScene(request)).toEqual(before);
 });
+
+test('arrows bound at one end keep the free point through canvas sync and reload', async ({ page, request }, testInfo) => {
+  const box = { type: 'rectangle', y: 250, width: 160, height: 80, backgroundColor: '#d0ebff', fillStyle: 'solid' };
+  const line = { type: 'arrow', strokeColor: '#1971c2', strokeWidth: 3 };
+  const elements = [
+    { ...box, id: 'box', x: 240, label: { text: 'Dimensions' } },
+    { ...box, id: 'other', x: 560, label: { text: 'Two points' } },
+    { ...box, id: 'target', x: 880, label: { text: 'End bound' } },
+    { ...line, id: 'down', x: 320, y: 330, width: 0, height: 120, start: { id: 'box' } },
+    { ...line, id: 'explicit', x: 640, y: 330, points: [[0, 0], [0, 120]], start: { id: 'other' } },
+    { ...line, id: 'up', x: 960, y: 450, points: [[0, 0], [0, -120]], end: { id: 'target' } },
+  ];
+  const response = await request.post('/api/elements/batch', { data: { elements } });
+  expect(response.ok()).toBeTruthy();
+  await page.goto('/');
+  for (let i = 0; i < 2; i++) {
+    const scene = await sync(page, request);
+    await page.screenshot({ path: testInfo.outputPath(`arrows-${i}.png`) });
+    for (const [id, x, target] of [['down', 320, 'box'], ['explicit', 640, 'other'], ['up', 960, 'target']]) {
+      const arrow = scene.find(el => el.id === id);
+      expect((id === 'up' ? arrow.endBinding : arrow.startBinding)?.elementId).toBe(target);
+      const [dx, dy] = id === 'up' ? arrow.points[0] : arrow.points.at(-1);
+      expect(arrow.x + dx).toBeCloseTo(x);
+      expect(arrow.y + dy).toBeCloseTo(450);
+    }
+    if (i === 0) await page.reload();
+  }
+});

@@ -760,11 +760,12 @@ function routeArrows(arrows: ServerElement[], elementMap: ReadonlyMap<string, Se
     // where they were put. Only the two ends are re-anchored, each facing the waypoint
     // next to it instead of the other shape. With no waypoints this is the edge-to-edge
     // line it has always been.
-    // A two-point native arrow may have only one binding. Keep its free
-    // endpoint in place instead of using the default for a new arrow.
-    const keepFreeEnd = (el.startBinding || el.endBinding) && (!startEl || !endEl);
-    const given = Array.isArray(el.points) && (el.points.length > 2 || (keepFreeEnd && el.points.length === 2))
-      ? (el.points as number[][]).map(([px, py]) => ({ x: el.x + (px ?? 0), y: el.y + (py ?? 0) }))
+    // Two points also carry the free endpoint when only one end is bound.
+    const given = Array.isArray(el.points) && el.points.length >= 2
+      ? el.points.map((point: number[] | { x: number; y: number }) => {
+          const [px, py] = Array.isArray(point) ? point : [point.x, point.y];
+          return { x: el.x + (px ?? 0), y: el.y + (py ?? 0) };
+        })
       : null;
     const waypoints = given ? given.slice(1, -1) : [];
 
@@ -774,7 +775,7 @@ function routeArrows(arrows: ServerElement[], elementMap: ReadonlyMap<string, Se
       : given?.[0] ?? { x: el.x, y: el.y };
     const endCenter = endEl
       ? { x: endEl.x + (endEl.width || 0) / 2, y: endEl.y + (endEl.height || 0) / 2 }
-      : given?.[given.length - 1] ?? { x: el.x + 100, y: el.y };
+      : given?.[given.length - 1] ?? { x: el.x + (el.width ?? 100), y: el.y + (el.height ?? 0) };
 
     const GAP = 8;
     const startFaces = waypoints[0] ?? endCenter;
@@ -797,11 +798,11 @@ function routeArrows(arrows: ServerElement[], elementMap: ReadonlyMap<string, Se
     const endDist = Math.sqrt(endDx * endDx + endDy * endDy) || 1;
 
     // An unbound end of a routed arrow stays exactly where the caller put it.
-    const finalStart = given && !startEl ? startPt : {
+    const finalStart = !startEl ? startPt : {
       x: startPt.x + (startDx / startDist) * GAP,
       y: startPt.y + (startDy / startDist) * GAP
     };
-    const finalEnd = given && !endEl ? endPt : {
+    const finalEnd = !endEl ? endPt : {
       x: endPt.x + (endDx / endDist) * GAP,
       y: endPt.y + (endDy / endDist) * GAP
     };

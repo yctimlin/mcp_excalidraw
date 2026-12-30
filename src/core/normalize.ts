@@ -85,7 +85,7 @@ export interface ElementInput {
 }
 
 // Shared element preparation: id generation, arrow binding conversion,
-// fontFamily normalization, default points for bound arrows, timestamps,
+// fontFamily normalization, default line and arrow points, timestamps,
 // and text→label conversion. Used by create/batch-create in both the MCP
 // server and the CLI so the two front-ends produce identical elements.
 export function prepareElement(elementData: ElementInput): ServerElement {
@@ -108,9 +108,9 @@ export function prepareElement(elementData: ElementInput): ServerElement {
     element.fontFamily = normalizeFontFamily(element.fontFamily);
   }
 
-  // For bound arrows without explicit points, set a default
-  if ((startElementId || endElementId) && !elementProps.points) {
-    (element as any).points = [[0, 0], [100, 0]];
+  // A partially bound arrow still needs its free endpoint before routing.
+  if ((element.type === 'arrow' || element.type === 'line') && !elementProps.points) {
+    element.points = [[0, 0], [element.width ?? 100, element.height ?? 0]];
   }
 
   // Convert text to label format for Excalidraw
