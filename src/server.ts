@@ -28,6 +28,7 @@ import {
 } from './types.js';
 import { z } from 'zod';
 import WebSocket from 'ws';
+import { boundTextSize, labelAnchor } from './core/expand-elements.js';
 import { isMainModule } from './core/entry.js';
 import { writePidFile, removePidFile } from './core/pidfile.js';
 import { renderScene, RenderError, MAX_SCALE } from './core/render/index.js';
@@ -824,12 +825,6 @@ function routeArrows(arrows: ServerElement[], elementMap: ReadonlyMap<string, Se
 
 // Move an imported label by its container's displacement, keeping any
 // custom offset, style and ID. Arrow labels follow the midpoint used by export.
-function labelAnchor(el: ServerElement): [number, number] {
-  const last = (el.type === 'arrow' || el.type === 'line') && Array.isArray(el.points)
-    ? el.points.at(-1) : undefined;
-  return [el.x + (last?.[0] ?? el.width ?? 0) / 2, el.y + (last?.[1] ?? el.height ?? 0) / 2];
-}
-
 function updateBoundText(before: ServerElement, after: ServerElement, changed: ServerElement[], text?: string): void {
   const ref = after.boundElements?.find(b => b.type === 'text');
   const label = ref && elements.get(ref.id);
@@ -843,6 +838,14 @@ function updateBoundText(before: ServerElement, after: ServerElement, changed: S
     // label would overwrite later edits when the canvas renders the scene.
     delete after.label;
     delete after.text;
+    if (text !== label.text) {
+      const { width, height } = boundTextSize(after, text, label);
+      // Keep the label's center (including any manual offset) while resizing.
+      if (label.width) label.x += (label.width - width) / 2;
+      if (label.height) label.y += (label.height - height) / 2;
+      label.width = width;
+      label.height = height;
+    }
     label.text = label.originalText = text;
   }
   label.x += newX - oldX;

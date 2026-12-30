@@ -248,24 +248,40 @@ async function checkImportedBindings(callTool, importScene, buildSceneFile) {
   assert(!created.isError, 'failed to seed the diagram');
   const before = (await buildSceneFile()).scene;
   const edit = async () => {
+    const labels = [];
+    for (const text of ['A much longer label', 'A much longer label\nsecond line', 'link']) {
+      const result = await callTool('update_element', { id: 'ab', text });
+      assert(!result.isError, 'failed to update the arrow label');
+      const label = (await buildSceneFile()).scene.elements.find(el => el.id === 'ab-label');
+      assert(label.text === text && label.originalText === text, 'the arrow label lost its text');
+      labels.push([label.x, label.y, label.width, label.height]);
+    }
     for (const patch of [{ id: 'a', text: 'New' }, { id: 'b', y: 200 }]) {
       const result = await callTool('update_element', patch);
       assert(!result.isError, `failed to update ${patch.id}`);
     }
     const { scene } = await buildSceneFile();
     assert(scene.elements.length === before.elements.length, 'an update added or lost elements');
-    return new Map(scene.elements.map(el => [el.id, el]));
+    return { labels, elements: new Map(scene.elements.map(el => [el.id, el])) };
   };
 
   const direct = await edit();
   await importScene({ data: JSON.stringify(before), mode: 'replace' });
   assert(JSON.stringify((await buildSceneFile()).scene) === JSON.stringify(before), 'import alone changed the scene');
-  const imported = await edit();
+  const { labels, elements: imported } = await edit();
+  assert(JSON.stringify(labels) === JSON.stringify(direct.labels),
+    `imported arrow label bounds ${JSON.stringify(labels)} differ from direct edits ${JSON.stringify(direct.labels)}`);
+  const [long, multiline, short] = labels;
+  assert(long[2] > short[2] && multiline[2] === long[2] && multiline[3] > long[3],
+    'label dimensions should follow the longest line and number of lines');
+  for (const [x, y, width, height] of labels) {
+    assert(x + width / 2 === 230 && y + height / 2 === 40, 'resizing shifted the arrow label center');
+  }
   const label = imported.get('a-label');
   assert(label.text === 'New' && label.originalText === 'New', 'the imported label still has its old text');
   for (const id of ['b-label', 'ab', 'ab-label']) {
     const actual = imported.get(id);
-    const expected = direct.get(id);
+    const expected = direct.elements.get(id);
     assert(actual.x === expected.x && actual.y === expected.y &&
       JSON.stringify(actual.points) === JSON.stringify(expected.points), `${id} did not follow the moved shape after import`);
   }
@@ -275,15 +291,18 @@ async function checkNativeBindings(importScene) {
   const scene = [
     { id: 'box', type: 'rectangle', x: 0, y: 0, width: 160, height: 80,
       boundElements: [{ id: 'caption', type: 'text' }, { id: 'out', type: 'arrow' }] },
-    { id: 'caption', type: 'text', containerId: 'box', x: 15, y: 23, text: 'Title', fontSize: 18 },
+    { id: 'caption', type: 'text', containerId: 'box', x: 15, y: 23, width: 60, height: 24, text: 'Title', fontSize: 18 },
     { id: 'out', type: 'arrow', x: 168, y: 40, points: [[0, 0], [120, 0]],
       startBinding: { elementId: 'box', focus: 0, gap: 8 }, endBinding: null },
   ];
   await importScene({ data: JSON.stringify(scene), mode: 'replace' });
-  await request('/api/elements/box', { method: 'PUT', ...json({ y: 100, label: { text: 'Changed' } }) });
+  const text = 'A much longer title for the box\nsecond line\nthird line';
+  await request('/api/elements/box', { method: 'PUT', ...json({ y: 100, label: { text } }) });
   const stored = new Map((await request('/api/elements')).body.elements.map(el => [el.id, el]));
   const caption = stored.get('caption');
-  assert(caption.text === 'Changed' && caption.fontSize === 18 && caption.x === 15 && caption.y === 123,
+  assert(caption.width > 60 && caption.height > 40, 'the imported caption retained its old dimensions');
+  assert(caption.text === text && caption.fontSize === 18 &&
+    caption.x + caption.width / 2 === 45 && caption.y + caption.height / 2 === 135,
     'updating a native label lost its identity, style or offset');
   const arrow = stored.get('out');
   const [dx, dy] = arrow.points[1];

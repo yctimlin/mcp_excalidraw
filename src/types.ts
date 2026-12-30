@@ -133,6 +133,7 @@ export interface ServerElement extends Omit<ExcalidrawElementBase, 'id'> {
   syncTimestamp?: string;
   text?: string;
   originalText?: string;
+  lineHeight?: number;
   fontSize?: number;
   fontFamily?: string | number;
   label?: {
