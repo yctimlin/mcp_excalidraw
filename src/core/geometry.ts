@@ -212,23 +212,71 @@ export async function ungroupElements(
   return { groupId, ungrouped: true, elementIds: memberIds, successCount };
 }
 
+// Point a copy at the other copies instead of at the originals. A reference to an
+// element that was not duplicated is dropped, as Excalidraw does. The frame is the
+// exception: a copy stays in the frame its original is in.
+function remapReferences(
+  element: any,
+  newIds: Map<string, string>,
+  newGroupIds: Map<string, string>
+): Record<string, unknown> {
+  const remapped: Record<string, unknown> = {};
+  for (const key of ['start', 'end']) {
+    if (!element[key]) continue;
+    const id = newIds.get(element[key].id);
+    remapped[key] = id ? { ...element[key], id } : undefined;
+  }
+  for (const key of ['startBinding', 'endBinding']) {
+    if (!element[key]) continue;
+    const elementId = newIds.get(element[key].elementId);
+    remapped[key] = elementId ? { ...element[key], elementId } : null;
+  }
+  if (element.containerId) {
+    remapped.containerId = newIds.get(element.containerId) ?? null;
+  }
+  if (element.frameId) {
+    remapped.frameId = newIds.get(element.frameId) ?? element.frameId;
+  }
+  if (element.boundElements) {
+    remapped.boundElements = element.boundElements.flatMap((bound: { id: string }) => {
+      const id = newIds.get(bound.id);
+      return id ? [{ ...bound, id }] : [];
+    });
+  }
+  if (element.groupIds) {
+    remapped.groupIds = element.groupIds.map((groupId: string) => {
+      if (!newGroupIds.has(groupId)) newGroupIds.set(groupId, generateId());
+      return newGroupIds.get(groupId);
+    });
+  }
+  return remapped;
+}
+
 export async function duplicateElements(
   elementIds: string[],
   offsetX = 20,
   offsetY = 20
 ): Promise<{ duplicates: ServerElement[]; canvasElements: ServerElement[] | null; offsetX: number; offsetY: number }> {
-  const duplicates: ServerElement[] = [];
+  const originals: ServerElement[] = [];
+  const newIds = new Map<string, string>();
   for (const id of elementIds) {
     const original = await getElementFromCanvas(id);
     if (!original) {
       logger.warn(`Element ${id} not found, skipping duplicate`);
       continue;
     }
+    originals.push(original);
+    newIds.set(original.id, generateId());
+  }
 
+  const duplicates: ServerElement[] = [];
+  const newGroupIds = new Map<string, string>();
+  for (const original of originals) {
     const { createdAt, updatedAt, version, syncedAt, source, syncTimestamp, ...rest } = original as any;
     const duplicate: ServerElement = {
       ...rest,
-      id: generateId(),
+      ...remapReferences(rest, newIds, newGroupIds),
+      id: newIds.get(original.id)!,
       x: original.x + offsetX,
       y: original.y + offsetY,
       createdAt: new Date().toISOString(),
