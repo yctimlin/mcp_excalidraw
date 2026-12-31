@@ -1,4 +1,6 @@
 import { ServerElement, normalizeFontFamily } from '../types.js';
+import { getFontEntry, getLineHeightInPx } from './render/fonts.js';
+import { measureTextWidth } from './render/text-metrics.js';
 
 // Expand the server's agent-friendly element format into real Excalidraw
 // elements: strip server metadata, add Excalidraw defaults, generate bound
@@ -67,6 +69,37 @@ export function fnv1a(str: string): number {
   return h >>> 0;
 }
 
+// Shapes created without dimensions get the same 100x100 default the live
+// tab's skeleton converter applies, so files and headless renders agree
+// with what the canvas shows instead of collapsing to a 0x0 element.
+const DEFAULT_DIMENSION = 100;
+
+// Bound labels are centered in a shape or at the midpoint of an arrow.
+export function labelAnchor(el: ServerElement): [number, number] {
+  const isArrow = el.type === 'arrow' || el.type === 'line';
+  const last = isArrow && Array.isArray(el.points) ? el.points.at(-1) : undefined;
+  const dx = Array.isArray(last) ? last[0] : last?.x;
+  const dy = Array.isArray(last) ? last[1] : last?.y;
+  return [el.x + (dx ?? el.width ?? DEFAULT_DIMENSION) / 2,
+    el.y + (dy ?? el.height ?? (isArrow ? 0 : DEFAULT_DIMENSION)) / 2];
+}
+
+// Use the same box for a newly exported label and an edit to an imported one.
+// Keep the usual single-line space, expanding for wider glyphs and extra lines.
+export function boundTextSize(container: ServerElement, text: string, label?: ServerElement) {
+  const isArrow = container.type === 'arrow' || container.type === 'line';
+  const fontSize = label?.fontSize ?? (isArrow ? 14 : (container.fontSize ?? 16));
+  const family = getFontEntry(label?.fontFamily ?? container.fontFamily ?? 1).family;
+  const lines = text.split(/\r?\n/);
+  let width = isArrow ? 60 : (container.width ?? DEFAULT_DIMENSION) - 20;
+  for (const line of lines) {
+    width = Math.max(width, measureTextWidth(line, `${fontSize}px ${family}`), isArrow ? line.length * 10 : 0);
+  }
+  const lineHeight = getLineHeightInPx(fontSize, label?.lineHeight ?? 1.25);
+  const height = Math.max(isArrow ? 24 : (container.height ?? DEFAULT_DIMENSION) / 2, lines.length * lineHeight);
+  return { width: Math.ceil(width), height: Math.ceil(height) };
+}
+
 export function expandElementsForExport(
   sourceElements: ServerElement[],
   options: ExpandOptions = {}
@@ -86,10 +119,6 @@ export function expandElementsForExport(
   const cleanedExportElements: Record<string, any>[] = [];
   const boundTextElements: Record<string, any>[] = [];
 
-  // Shapes created without dimensions get the same 100x100 default the live
-  // tab's skeleton converter applies, so files and headless renders agree
-  // with what the canvas shows instead of collapsing to a 0x0 element.
-  const DEFAULT_DIMENSION = 100;
   const hasOwnGeometry = (type: string) =>
     type === 'arrow' || type === 'line' || type === 'freedraw' || type === 'text';
 
@@ -171,7 +200,7 @@ export function expandElementsForExport(
     // by rerouteBoundArrows), so synthesize live bindings from the refs —
     // otherwise arrows don't stick to shapes when moved in Excalidraw.
     if (el.type === 'arrow' || el.type === 'line') {
-      base.points = rest.points ?? [[0, 0], [100, 0]];
+      base.points = rest.points ?? [[0, 0], [rest.width ?? 100, rest.height ?? 0]];
       base.lastCommittedPoint = null;
       if (rest.startBinding) {
         base.startBinding = { ...rest.startBinding, fixedPoint: rest.startBinding.fixedPoint ?? null };
@@ -207,35 +236,15 @@ export function expandElementsForExport(
       ];
 
       // Compute text position: centered in shape, or at arrow midpoint
-      let textX: number, textY: number, textW: number, textH: number;
       const isArrow = el.type === 'arrow' || el.type === 'line';
-
-      if (isArrow) {
-        // Position at midpoint of arrow path
-        const pts = base.points || [[0, 0], [100, 0]];
-        const lastPt = pts[pts.length - 1];
-        const midX = base.x + (lastPt[0] / 2);
-        const midY = base.y + (lastPt[1] / 2);
-        const labelW = Math.max(labelText.length * 10, 60);
-        textX = midX - labelW / 2;
-        textY = midY - 12;
-        textW = labelW;
-        textH = 24;
-      } else {
-        // Center inside shape container
-        const containerW = base.width ?? 160;
-        const containerH = base.height ?? 80;
-        textX = base.x + 10;
-        textY = base.y + containerH / 4;
-        textW = containerW - 20;
-        textH = containerH / 2;
-      }
+      const { width: textW, height: textH } = boundTextSize(el, labelText);
+      const [midX, midY] = labelAnchor(el);
 
       boundTextElements.push({
         id: textId,
         type: 'text',
-        x: textX,
-        y: textY,
+        x: midX - textW / 2,
+        y: midY - textH / 2,
         width: textW,
         height: textH,
         angle: 0,

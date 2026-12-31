@@ -622,7 +622,9 @@ export function acquireDurableStateLock(): void {
         removeEmptyLockDirectory(lockDirectory);
         continue;
       }
-      if (processIsRunning(owner.pid)) {
+      // This process does not hold the lock yet, so an owner with its PID is
+      // left over from an earlier run. Containers reuse the same PID on restart.
+      if (owner.pid !== process.pid && processIsRunning(owner.pid)) {
         throw new Error(`Canvas data directory is already owned by process ${owner.pid}`);
       }
 
@@ -913,7 +915,7 @@ function requireInitializedState(): void {
 // Counts committed element changes since this process started. A browser tab
 // sends the revision its scene is based on when it syncs, so the server can
 // refuse a full-scene overwrite from a tab that missed a change. File uploads
-// do not count: files are keyed by id and never overwritten by a sync.
+// and snapshots do not count: a sync never overwrites them.
 let sceneRevision = 0;
 
 export function canvasRevision(): number {

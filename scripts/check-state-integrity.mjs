@@ -134,6 +134,33 @@ async function checkSnapshotsAreImmutable() {
   );
 }
 
+async function checkFreeEndpoints(callTool, expandElementsForExport) {
+  await request('/api/elements/clear', { method: 'DELETE' });
+  const arrow = { type: 'arrow', x: 80, y: 80, startElementId: 'box' };
+  const result = await callTool('batch_create_elements', { elements: [
+    { id: 'box', type: 'rectangle', x: 0, y: 0, width: 160, height: 80 },
+    { ...arrow, id: 'size', width: 0, height: 120 },
+    { ...arrow, id: 'points', width: 90, height: 0, points: [[0, 0], [0, 120]] },
+    { ...arrow, id: 'fallback' },
+    { id: 'in', type: 'arrow', x: 80, y: 200, endElementId: 'box', points: [[0, 0], [0, -120]] },
+  ] });
+  assert(!result.isError, JSON.stringify(result.content));
+
+  for (const moved of [false, true]) {
+    if (moved) await request('/api/elements/box', { method: 'PUT', ...json({ x: 50 }) });
+    const stored = (await request('/api/elements')).body.elements;
+    for (const scene of [stored, expandElementsForExport(stored, { deterministic: true })]) {
+      for (const id of ['size', 'points', 'fallback', 'in']) {
+        const el = scene.find(e => e.id === id);
+        const [dx, dy] = id === 'in' ? el.points[0] : el.points.at(-1);
+        const [x, y] = id === 'fallback' ? [180, 80] : [80, 200];
+        assert(Math.abs(el.x + dx - x) < 0.001 && Math.abs(el.y + dy - y) < 0.001,
+          `${id}: expected free endpoint at ${x},${y}, got ${el.x + dx},${el.y + dy}`);
+      }
+    }
+  }
+}
+
 async function checkBoundArrowsKeepWaypoints() {
   await request('/api/elements/clear', { method: 'DELETE' });
   const from = { id: 'from', type: 'rectangle', x: 100, y: 100, width: 160, height: 44 };
@@ -209,6 +236,103 @@ async function checkBoundArrowsKeepWaypoints() {
   // An update that sets points keeps them, as it did before.
   await request('/api/elements/plain', { method: 'PUT', ...json({ points: given }) });
   assert((await byId()).get('plain').points.length === 4, 'an update with waypoints dropped them');
+}
+
+async function checkImportedBindings(callTool, importScene, buildSceneFile) {
+  await request('/api/elements/clear', { method: 'DELETE' });
+  const created = await callTool('batch_create_elements', { elements: [
+    { id: 'a', type: 'rectangle', x: 0, y: 0, width: 160, height: 80, text: 'Old' },
+    { id: 'b', type: 'rectangle', x: 300, y: 0, width: 160, height: 80, text: 'B' },
+    { id: 'ab', type: 'arrow', x: 0, y: 0, startElementId: 'a', endElementId: 'b', text: 'link' },
+  ] });
+  assert(!created.isError, 'failed to seed the diagram');
+  const before = (await buildSceneFile()).scene;
+  const edit = async () => {
+    const labels = [];
+    for (const text of ['A much longer label', 'A much longer label\nsecond line', 'link']) {
+      const result = await callTool('update_element', { id: 'ab', text });
+      assert(!result.isError, 'failed to update the arrow label');
+      const label = (await buildSceneFile()).scene.elements.find(el => el.id === 'ab-label');
+      assert(label.text === text && label.originalText === text, 'the arrow label lost its text');
+      labels.push([label.x, label.y, label.width, label.height]);
+    }
+    for (const patch of [{ id: 'a', text: 'New' }, { id: 'b', y: 200 }]) {
+      const result = await callTool('update_element', patch);
+      assert(!result.isError, `failed to update ${patch.id}`);
+    }
+    const { scene } = await buildSceneFile();
+    assert(scene.elements.length === before.elements.length, 'an update added or lost elements');
+    return { labels, elements: new Map(scene.elements.map(el => [el.id, el])) };
+  };
+
+  const direct = await edit();
+  await importScene({ data: JSON.stringify(before), mode: 'replace' });
+  assert(JSON.stringify((await buildSceneFile()).scene) === JSON.stringify(before), 'import alone changed the scene');
+  const { labels, elements: imported } = await edit();
+  assert(JSON.stringify(labels) === JSON.stringify(direct.labels),
+    `imported arrow label bounds ${JSON.stringify(labels)} differ from direct edits ${JSON.stringify(direct.labels)}`);
+  const [long, multiline, short] = labels;
+  assert(long[2] > short[2] && multiline[2] === long[2] && multiline[3] > long[3],
+    'label dimensions should follow the longest line and number of lines');
+  for (const [x, y, width, height] of labels) {
+    assert(x + width / 2 === 230 && y + height / 2 === 40, 'resizing shifted the arrow label center');
+  }
+  const label = imported.get('a-label');
+  assert(label.text === 'New' && label.originalText === 'New', 'the imported label still has its old text');
+  for (const id of ['b-label', 'ab', 'ab-label']) {
+    const actual = imported.get(id);
+    const expected = direct.elements.get(id);
+    assert(actual.x === expected.x && actual.y === expected.y &&
+      JSON.stringify(actual.points) === JSON.stringify(expected.points), `${id} did not follow the moved shape after import`);
+  }
+}
+
+async function checkNativeBindings(importScene) {
+  const scene = [
+    { id: 'box', type: 'rectangle', x: 0, y: 0, width: 160, height: 80,
+      boundElements: [{ id: 'caption', type: 'text' }, { id: 'out', type: 'arrow' }] },
+    { id: 'caption', type: 'text', containerId: 'box', x: 15, y: 23, width: 60, height: 24, text: 'Title', fontSize: 18 },
+    { id: 'out', type: 'arrow', x: 168, y: 40, points: [[0, 0], [120, 0]],
+      startBinding: { elementId: 'box', focus: 0, gap: 8 }, endBinding: null },
+  ];
+  await importScene({ data: JSON.stringify(scene), mode: 'replace' });
+  const text = 'A much longer title for the box\nsecond line\nthird line';
+  await request('/api/elements/box', { method: 'PUT', ...json({ y: 100, label: { text } }) });
+  const stored = new Map((await request('/api/elements')).body.elements.map(el => [el.id, el]));
+  const caption = stored.get('caption');
+  assert(caption.width > 60 && caption.height > 40, 'the imported caption retained its old dimensions');
+  assert(caption.text === text && caption.fontSize === 18 &&
+    caption.x + caption.width / 2 === 45 && caption.y + caption.height / 2 === 135,
+    'updating a native label lost its identity, style or offset');
+  const arrow = stored.get('out');
+  const [dx, dy] = arrow.points[1];
+  assert(arrow.y !== 40 && Math.abs(arrow.x + dx - 288) < 0.01 && Math.abs(arrow.y + dy - 40) < 0.01,
+    'moving the bound end of an imported arrow moved its free end');
+}
+
+async function checkUnboundLinesKeepTheirSize(callTool, expandElementsForExport) {
+  await request('/api/elements/clear', { method: 'DELETE' });
+  const elements = [
+    { id: 'down', type: 'arrow', x: 100, y: 100, width: 0, height: 200 },
+    { id: 'diag', type: 'arrow', x: 200, y: 100, width: 300, height: 200 },
+    { id: 'line', type: 'line', x: 100, y: 350, width: 400, height: 0 },
+  ];
+  const expected = { down: [[0, 0], [0, 200]], diag: [[0, 0], [300, 200]], line: [[0, 0], [400, 0]] };
+  const pointsOf = list => JSON.stringify(Object.fromEntries(
+    list.filter(el => el.id in expected).map(el => [el.id, el.points ?? null]),
+  ));
+
+  // Created through MCP (and the CLI, which prepares elements the same way).
+  const result = await callTool('batch_create_elements', { elements });
+  assert(!result.isError, `batch create failed: ${JSON.stringify(result.content)}`);
+  const stored = (await request('/api/elements')).body.elements;
+  assert(pointsOf(stored) === JSON.stringify(expected),
+    `lines created without points were stored as ${pointsOf(stored)}`);
+
+  // Exported from a scene whose lines never got points.
+  const exported = expandElementsForExport(elements, { deterministic: true });
+  assert(pointsOf(exported) === JSON.stringify(expected),
+    `lines without points were exported as ${pointsOf(exported)}`);
 }
 
 function runCli(args) {
@@ -330,15 +454,20 @@ child.stderr.on('data', chunk => { output += chunk.toString(); });
 
 try {
   await waitForHealth(child, () => output.trim());
-  const { importScene } = await import('../dist/core/scene-io.js');
+  const { importScene, buildSceneFile } = await import('../dist/core/scene-io.js');
   const { callExcalidrawTool } = await import('../dist/core/mcp-dispatch.js');
+  const { expandElementsForExport } = await import('../dist/core/expand-elements.js');
 
   const checks = [
     ['MCP queries preserve filter value types', () => checkMcpTypedFilters(callExcalidrawTool)],
     ['replace imports are atomic', () => checkReplaceImportIsAtomic(importScene)],
     ['sync input is validated before use', checkSyncValidatesBeforeUse],
     ['saved snapshots are immutable', checkSnapshotsAreImmutable],
+    ['partially bound arrows keep their free endpoints', () => checkFreeEndpoints(callExcalidrawTool, expandElementsForExport)],
     ['bound arrows keep the waypoints they were given', checkBoundArrowsKeepWaypoints],
+    ['imported labels and arrows follow updates', () => checkImportedBindings(callExcalidrawTool, importScene, buildSceneFile)],
+    ['native labels keep their offsets and unbound endpoints stay put', () => checkNativeBindings(importScene)],
+    ['unbound lines and arrows keep their width and height', () => checkUnboundLinesKeepTheirSize(callExcalidrawTool, expandElementsForExport)],
     ['CLI snapshot restore is atomic and keeps frames', checkCliSnapshotRestore],
     ['MCP snapshot restore is atomic and keeps frames', () => checkMcpSnapshotRestore(callExcalidrawTool)],
   ];

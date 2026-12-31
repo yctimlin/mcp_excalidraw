@@ -28,6 +28,7 @@ import {
 } from './types.js';
 import { z } from 'zod';
 import WebSocket from 'ws';
+import { boundTextSize, labelAnchor } from './core/expand-elements.js';
 import { isMainModule } from './core/entry.js';
 import { writePidFile, removePidFile } from './core/pidfile.js';
 import { renderScene, RenderError, MAX_SCALE } from './core/render/index.js';
@@ -496,15 +497,17 @@ app.put('/api/elements/:id', (req: Request, res: Response) => {
       }
     }
 
-    // Moving/resizing a shape must drag its bound arrows along. Keep the
-    // element update and every in-place arrow reroute in one durable mutation.
+    // Keep the element, its bound text and its connectors in one checkpoint.
     const geometryChanged = ['x', 'y', 'width', 'height']
       .some(key => Object.prototype.hasOwnProperty.call(body, key));
-    const reroutedArrows = commitCanvasMutation(() => {
+    const changed = commitCanvasMutation(() => {
       elements.set(id, updatedElement);
-      return geometryChanged && updatedElement.type !== 'arrow' && updatedElement.type !== 'line'
-        ? rerouteBoundArrows(id)
-        : [];
+      const related: ServerElement[] = [];
+      updateBoundText(existingElement, updatedElement, related, updates.label?.text ?? updates.text);
+      if (geometryChanged && updatedElement.type !== 'arrow' && updatedElement.type !== 'line') {
+        rerouteBoundArrows(existingElement, updatedElement, related);
+      }
+      return related;
     });
 
     // Publish only after the complete mutation has been checkpointed.
@@ -513,8 +516,8 @@ app.put('/api/elements/:id', (req: Request, res: Response) => {
       element: updatedElement
     };
     broadcast(message);
-    for (const arrow of reroutedArrows) {
-      broadcast({ type: 'element_updated', element: arrow } as ElementUpdatedMessage);
+    for (const element of changed) {
+      broadcast({ type: 'element_updated', element } as ElementUpdatedMessage);
     }
 
     res.json({
@@ -745,22 +748,29 @@ function resolveArrowBindings(batchElements: ServerElement[], includeExisting = 
     });
   }
 
-  for (const el of batchElements) {
+  // Only shorthand refs need routing on creation. Importing native bindings
+  // must preserve the original points until an endpoint actually moves.
+  routeArrows(batchElements.filter(el => el.start || el.end), elementMap);
+}
+
+function routeArrows(arrows: ServerElement[], elementMap: ReadonlyMap<string, ServerElement>): void {
+  for (const el of arrows) {
     if (el.type !== 'arrow' && el.type !== 'line') continue;
-    const startRef = (el as any).start as { id: string } | undefined;
-    const endRef = (el as any).end as { id: string } | undefined;
-
-    if (!startRef && !endRef) continue;
-
-    const startEl = startRef ? elementMap.get(startRef.id) : undefined;
-    const endEl = endRef ? elementMap.get(endRef.id) : undefined;
+    const startId = el.start?.id ?? el.startBinding?.elementId;
+    const endId = el.end?.id ?? el.endBinding?.elementId;
+    const startEl = startId ? elementMap.get(startId) : undefined;
+    const endEl = endId ? elementMap.get(endId) : undefined;
 
     // Waypoints the caller gave (anything between the first and last point) are kept
     // where they were put. Only the two ends are re-anchored, each facing the waypoint
     // next to it instead of the other shape. With no waypoints this is the edge-to-edge
     // line it has always been.
-    const given = Array.isArray(el.points) && el.points.length > 2
-      ? (el.points as number[][]).map(([px, py]) => ({ x: el.x + (px ?? 0), y: el.y + (py ?? 0) }))
+    // Two points also carry the free endpoint when only one end is bound.
+    const given = Array.isArray(el.points) && el.points.length >= 2
+      ? el.points.map((point: number[] | { x: number; y: number }) => {
+          const [px, py] = Array.isArray(point) ? point : [point.x, point.y];
+          return { x: el.x + (px ?? 0), y: el.y + (py ?? 0) };
+        })
       : null;
     const waypoints = given ? given.slice(1, -1) : [];
 
@@ -770,7 +780,7 @@ function resolveArrowBindings(batchElements: ServerElement[], includeExisting = 
       : given?.[0] ?? { x: el.x, y: el.y };
     const endCenter = endEl
       ? { x: endEl.x + (endEl.width || 0) / 2, y: endEl.y + (endEl.height || 0) / 2 }
-      : given?.[given.length - 1] ?? { x: el.x + 100, y: el.y };
+      : given?.[given.length - 1] ?? { x: el.x + (el.width ?? 100), y: el.y + (el.height ?? 0) };
 
     const GAP = 8;
     const startFaces = waypoints[0] ?? endCenter;
@@ -793,11 +803,11 @@ function resolveArrowBindings(batchElements: ServerElement[], includeExisting = 
     const endDist = Math.sqrt(endDx * endDx + endDy * endDy) || 1;
 
     // An unbound end of a routed arrow stays exactly where the caller put it.
-    const finalStart = given && !startEl ? startPt : {
+    const finalStart = !startEl ? startPt : {
       x: startPt.x + (startDx / startDist) * GAP,
       y: startPt.y + (startDy / startDist) * GAP
     };
-    const finalEnd = given && !endEl ? endPt : {
+    const finalEnd = !endEl ? endPt : {
       x: endPt.x + (endDx / endDist) * GAP,
       y: endPt.y + (endDy / endDist) * GAP
     };
@@ -817,23 +827,109 @@ function resolveArrowBindings(batchElements: ServerElement[], includeExisting = 
   }
 }
 
-// After a shape's geometry changes, recompute every arrow bound to it so the
-// visual connection follows the shape — bindings are otherwise only resolved
-// at creation time, which left arrows floating at stale coordinates when
-// update/align/distribute moved their endpoints. Returns the re-routed arrows.
-function rerouteBoundArrows(movedId: string): ServerElement[] {
-  const rerouted: ServerElement[] = [];
+// Move an imported label by its container's displacement, keeping any
+// custom offset, style and ID. Arrow labels follow the midpoint used by export.
+function updateBoundText(before: ServerElement, after: ServerElement, changed: ServerElement[], text?: string): void {
+  const ref = after.boundElements?.find(b => b.type === 'text');
+  const label = ref && elements.get(ref.id);
+  if (label?.type !== 'text' || label.containerId !== after.id) return;
+
+  const [oldX, oldY] = labelAnchor(before);
+  const [newX, newY] = labelAnchor(after);
+  if (text === undefined && oldX === newX && oldY === newY) return;
+  if (text !== undefined) {
+    // The existing text element owns the content. A second shorthand
+    // label would overwrite later edits when the canvas renders the scene.
+    delete after.label;
+    delete after.text;
+    if (text !== label.text) {
+      const { width, height } = boundTextSize(after, text, label);
+      // Keep the label's center (including any manual offset) while resizing.
+      if (label.width) label.x += (label.width - width) / 2;
+      if (label.height) label.y += (label.height - height) / 2;
+      label.width = width;
+      label.height = height;
+    }
+    label.text = label.originalText = text;
+  }
+  label.x += newX - oldX;
+  label.y += newY - oldY;
+  label.updatedAt = after.updatedAt;
+  label.version = (label.version || 0) + 1;
+  changed.push(label);
+}
+
+// Preserve an elbow's attachment and terminal segment direction when its
+// shape moves. A ray towards a stationary bend would make the segment diagonal.
+function moveElbow(el: ServerElement, from: ServerElement, to: ServerElement): boolean {
+  if (!el.elbowed || !Array.isArray(el.points) || el.points.length < 2) return false;
+  const path = el.points.map((p: [number, number] | { x: number; y: number }) => ({
+    x: el.x + (Array.isArray(p) ? p[0] : p.x),
+    y: el.y + (Array.isArray(p) ? p[1] : p.y),
+  }));
+  const last = path.length - 1;
+  const start = path[0]!;
+  const end = path[last]!;
+  // Tiny floating point offsets from edge intersection should not flip an axis.
+  const isHorizontal = (a: typeof start, b: typeof start) =>
+    Math.abs(a.x - b.x) >= Math.abs(a.y - b.y);
+  const horizontal = isHorizontal(start, path[1]!);
+  const endHorizontal = isHorizontal(end, path[last - 1]!);
+  const move = (p: { x: number; y: number }) => {
+    // Keep the gap outside the shape and scale offsets along its edge.
+    const fraction = (v: number, size = 0) => size ? Math.min(1, Math.max(0, v / size)) : 0;
+    p.x += to.x - from.x + fraction(p.x - from.x, from.width) * ((to.width ?? 0) - (from.width ?? 0));
+    p.y += to.y - from.y + fraction(p.y - from.y, from.height) * ((to.height ?? 0) - (from.height ?? 0));
+  };
+  if ((el.start?.id ?? el.startBinding?.elementId) === from.id) move(start);
+  if ((el.end?.id ?? el.endBinding?.elementId) === from.id) move(end);
+  if (last === 1) {
+    // A formerly straight elbow needs two bends once its ends stop lining up.
+    if (start.x !== end.x && start.y !== end.y) {
+      const x = (start.x + end.x) / 2;
+      const y = (start.y + end.y) / 2;
+      if (horizontal) path.splice(1, 0, { x, y: start.y }, { x, y: end.y });
+      else path.splice(1, 0, { x: start.x, y }, { x: end.x, y });
+    }
+  } else {
+    if (horizontal) path[1]!.y = start.y;
+    else path[1]!.x = start.x;
+    if (endHorizontal) path[last - 1]!.y = end.y;
+    else path[last - 1]!.x = end.x;
+  }
+  // Moving a straightened connector back into alignment can collapse both bends.
+  if (path.length === 4 && path[1]!.x === path[2]!.x && path[1]!.y === path[2]!.y &&
+      (start.x === end.x || start.y === end.y)) {
+    path.splice(1, 2);
+  }
+  el.x = start.x;
+  el.y = start.y;
+  el.points = path.map(p => [p.x - start.x, p.y - start.y]);
+  let minX = start.x, maxX = start.x, minY = start.y, maxY = start.y;
+  for (const p of path) {
+    minX = Math.min(minX, p.x);
+    maxX = Math.max(maxX, p.x);
+    minY = Math.min(minY, p.y);
+    maxY = Math.max(maxY, p.y);
+  }
+  el.width = maxX - minX;
+  el.height = maxY - minY;
+  return true;
+}
+
+function rerouteBoundArrows(from: ServerElement, to: ServerElement, changed: ServerElement[]): void {
+  const movedId = from.id;
   elements.forEach(el => {
     if (el.type !== 'arrow' && el.type !== 'line') return;
-    const startRef = (el as any).start as { id: string } | undefined;
-    const endRef = (el as any).end as { id: string } | undefined;
-    if (startRef?.id !== movedId && endRef?.id !== movedId) return;
-    resolveArrowBindings([el]);
+    if ((el.start?.id ?? el.startBinding?.elementId) !== movedId &&
+        (el.end?.id ?? el.endBinding?.elementId) !== movedId) return;
+    const before = { ...el };
+    if (!moveElbow(el, from, to)) routeArrows([el], elements);
     el.updatedAt = new Date().toISOString();
     el.version = (el.version || 0) + 1;
-    rerouted.push(el);
+    changed.push(el);
+    updateBoundText(before, el, changed);
   });
-  return rerouted;
 }
 
 // Batch create elements
@@ -1446,7 +1542,7 @@ app.post('/api/snapshots', (req: Request, res: Response) => {
       createdAt: new Date().toISOString()
     };
 
-    commitCanvasMutation(() => snapshots.set(name, snapshot));
+    commitCanvasMutation(() => snapshots.set(name, snapshot), { changesElements: false });
     logger.info(`Snapshot saved: "${name}" with ${snapshot.elements.length} elements`);
 
     res.json({

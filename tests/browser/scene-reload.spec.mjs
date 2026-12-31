@@ -211,7 +211,7 @@ test('reconnect and server incremental updates preserve an existing frame', asyn
   await page.goto('/');
   await expect(syncButton(page)).toBeEnabled();
   socket.reconnect();
-  await expect(page.getByText('Disconnected', { exact: true })).toBeVisible();
+  await expect(page.getByRole('status', { name: 'Disconnected', exact: true })).toBeVisible();
   await expect(syncButton(page)).toBeDisabled();
   await expect(syncButton(page)).toBeEnabled({ timeout: 15000 });
   const created = await request.post('/api/elements', {
@@ -391,6 +391,7 @@ test('explicit clear succeeds after loading and remains empty on reload', async 
   await seed(request, frameScene());
   await page.goto('/');
   await expect(syncButton(page)).toBeEnabled();
+  page.once('dialog', dialog => dialog.accept());
   await page.getByRole('button', { name: 'Clear Canvas', exact: true }).click();
   await expect.poll(() => serverScene(request)).toEqual([]);
   await page.reload();
@@ -456,6 +457,7 @@ test('failed clear keeps the visible and saved scene protected', async ({ page, 
   await expect(syncButton(page)).toBeEnabled();
   const before = await serverScene(request);
   await page.route('**/api/elements/clear', route => route.fulfill({ status: 503, json: { error: 'unavailable' } }));
+  page.once('dialog', dialog => dialog.accept());
   await page.getByRole('button', { name: 'Clear Canvas', exact: true }).click();
   await expect(warning(page)).toBeVisible();
   await expect(page.getByText('repro-frame', { exact: true })).toBeVisible();
@@ -625,4 +627,54 @@ test('a sync from another tab reloads this tab', async ({ page, request }) => {
   await seed(request, frameScene());
   await expect(page.getByText('repro-frame', { exact: true })).toBeVisible();
   expectFrame(await sync(page, request));
+});
+
+test('saving a snapshot does not make an open tab stale', async ({ page, request }) => {
+  await seed(request, frameScene());
+  await page.goto('/');
+  await expect(syncButton(page)).toBeEnabled();
+  const saved = await request.post('/api/snapshots', { data: { name: 'revision-check' } });
+  expect(saved.ok()).toBeTruthy();
+  expectFrame(await sync(page, request));
+});
+
+test('clear shortcut asks first and keeps the scene when dismissed', async ({ page, request }) => {
+  await seed(request, frameScene());
+  await page.goto('/');
+  await expect(syncButton(page)).toBeEnabled();
+  const before = await serverScene(request);
+  let asked = false;
+  page.once('dialog', dialog => { asked = true; void dialog.dismiss(); });
+  await page.keyboard.press('Control+Alt+Backspace');
+  expect(asked).toBe(true);
+  await expect(page.getByText('repro-frame', { exact: true })).toBeVisible();
+  expect(await serverScene(request)).toEqual(before);
+});
+
+test('arrows bound at one end keep the free point through canvas sync and reload', async ({ page, request }, testInfo) => {
+  const box = { type: 'rectangle', y: 250, width: 160, height: 80, backgroundColor: '#d0ebff', fillStyle: 'solid' };
+  const line = { type: 'arrow', strokeColor: '#1971c2', strokeWidth: 3 };
+  const elements = [
+    { ...box, id: 'box', x: 240, label: { text: 'Dimensions' } },
+    { ...box, id: 'other', x: 560, label: { text: 'Two points' } },
+    { ...box, id: 'target', x: 880, label: { text: 'End bound' } },
+    { ...line, id: 'down', x: 320, y: 330, width: 0, height: 120, start: { id: 'box' } },
+    { ...line, id: 'explicit', x: 640, y: 330, points: [[0, 0], [0, 120]], start: { id: 'other' } },
+    { ...line, id: 'up', x: 960, y: 450, points: [[0, 0], [0, -120]], end: { id: 'target' } },
+  ];
+  const response = await request.post('/api/elements/batch', { data: { elements } });
+  expect(response.ok()).toBeTruthy();
+  await page.goto('/');
+  for (let i = 0; i < 2; i++) {
+    const scene = await sync(page, request);
+    await page.screenshot({ path: testInfo.outputPath(`arrows-${i}.png`) });
+    for (const [id, x, target] of [['down', 320, 'box'], ['explicit', 640, 'other'], ['up', 960, 'target']]) {
+      const arrow = scene.find(el => el.id === id);
+      expect((id === 'up' ? arrow.endBinding : arrow.startBinding)?.elementId).toBe(target);
+      const [dx, dy] = id === 'up' ? arrow.points[0] : arrow.points.at(-1);
+      expect(arrow.x + dx).toBeCloseTo(x);
+      expect(arrow.y + dy).toBeCloseTo(450);
+    }
+    if (i === 0) await page.reload();
+  }
 });

@@ -83,7 +83,16 @@ Excalidraw has an [official MCP](https://github.com/excalidraw/excalidraw-mcp) �
 
 ## What's New
 
-Current package version: **2.2.0**. The current release line is **v2.2 — Editable PNGs & Durable Canvas**.
+The current package version is **2.2.1**.
+
+### v2.2.1 — More Reliable Arrows, Labels & Canvas Editing
+
+- **Edit imported diagrams.** Rename a shape or change a connector label and the next export includes the new text. Multiline labels resize around their centers. Moving a shape brings its bound text and arrows along. (#169, thanks @ruixingshi)
+- **Keep arrows on course.** Bound arrows retain intermediate waypoints. Elbow arrows keep their right angles when you move or resize a connected shape. (#153, thanks @ldele, and #172)
+- **Draw lines and arrows to size.** Unbound lines and arrows use the supplied width and height when you omit `points`. Bind just one end of an arrow and the free end stays where you placed it. (#167, thanks @mvanhorn, and #170)
+- **Use the compact canvas toolbar.** Press `Ctrl+Alt+S` to sync or `Ctrl+Alt+Backspace` to open the clear confirmation. On macOS, use `⌘⌥S` or `⌘⌥Delete`. (#156, thanks @codewarnab)
+- **Restart a durable canvas in Docker.** After an unclean shutdown, the server can reclaim a stale lock when the container reuses its PID. Keep one writer per data directory. (#162, thanks @RamiNoodle733)
+- **Limit Obsidian decompression.** Imports reject compressed drawing blocks that expand beyond 10 MiB. (#159, thanks @adembilge)
 
 ### v2.2.0 — Editable PNGs & Durable Canvas
 
@@ -345,7 +354,7 @@ Two REST rules are stricter in durable mode, and both return `409`: upload an im
 
 If the checkpoint has already been renamed into place but the final directory flush fails, the request fails without a success broadcast and further mutations are refused until restart. The published scene stays in memory so it agrees with the file on disk; the failed request may appear in the recovered scene. On Windows, Node.js does not provide directory fsync, so the store flushes file contents and uses atomic publication without claiming the same directory durability barrier.
 
-The data-directory lock grants one process exclusive ownership of that durable state, including when servers use different ports. It stores one token-specific owner file so stale-lock reclamation cannot delete a newer owner's evidence. The existing pidfile has a separate job: it identifies a listening process for `start` / `stop` lifecycle commands. Local filesystems and one writer are supported; network filesystems, shared multi-writer access, automatic blob garbage collection, databases, and cloud persistence are out of scope.
+The data-directory lock grants one process exclusive ownership of that durable state, including when servers use different ports. It stores one token-specific owner file so stale-lock reclamation cannot delete a newer owner's evidence. Ownership is checked by PID, which cannot tell containers apart, so never run two containers on one data directory at the same time. The existing pidfile has a separate job: it identifies a listening process for `start` / `stop` lifecycle commands. Local filesystems and one writer are supported; network filesystems, shared multi-writer access, automatic blob garbage collection, databases, and cloud persistence are out of scope.
 
 > **Privacy:** durable state contains the diagram and embedded image payloads. Keep the directory outside repositories and shared folders, restrict its permissions, and mount it as a private writable volume when using containers.
 
@@ -607,7 +616,7 @@ curl http://127.0.0.1:3000/health
 
 ### Regression Checks
 
-`npm test` builds the server and runs seven suites, each also available on its own:
+`npm test` builds the server and runs eight suites, each also available on its own:
 
 ```bash
 npm test
@@ -618,14 +627,16 @@ npm run test:state    # atomic import and snapshot restore, sync validation
 npm run test:durable  # restart recovery, checkpoint failures, directory ownership
 npm run test:share    # default and self-hosted share targets
 npm run test:paths    # MCP file containment, symlinks, allowed file types
+npm run test:obsidian # Obsidian .excalidraw.md import, including the 10 MiB lz-string cap
 ```
 
 ### Canvas Browser Regression Tests
 
 These Chromium tests build the app and start an isolated localhost server. They
 cover frame reload/reconnect, mixed scenes, failed-load sync protection, stale
-responses, clearing/deletion, Mermaid imports, SVG export, dropped images, and
-text measurement after fonts load. They refuse to reuse an existing server; set
+responses, clearing/deletion, Mermaid imports, SVG export, dropped images,
+arrow bindings, elbow routing, and text measurement after fonts load.
+The tests start a fresh server. Set
 `CANVAS_TEST_PORT` if port 51910 is occupied.
 
 ```bash
