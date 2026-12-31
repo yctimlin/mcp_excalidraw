@@ -83,7 +83,16 @@ Excalidraw has an [official MCP](https://github.com/excalidraw/excalidraw-mcp) �
 
 ## What's New
 
-Current package version: **2.2.0**. The current release line is **v2.2 — Editable PNGs & Durable Canvas**.
+The current package version is **2.2.1**.
+
+### v2.2.1 — More Reliable Arrows, Labels & Canvas Editing
+
+- **Edit imported diagrams.** Rename a shape or change a connector label and the next export includes the new text. Multiline labels resize around their centers. Moving a shape brings its bound text and arrows along. (#169, thanks @ruixingshi)
+- **Keep arrows on course.** Bound arrows retain intermediate waypoints. Elbow arrows keep their right angles when you move or resize a connected shape. (#153, thanks @ldele, and #172)
+- **Draw lines and arrows to size.** Unbound lines and arrows use the supplied width and height when you omit `points`. Bind just one end of an arrow and the free end stays where you placed it. (#167, thanks @mvanhorn, and #170)
+- **Use the compact canvas toolbar.** Press `Ctrl+Alt+S` to sync or `Ctrl+Alt+Backspace` to open the clear confirmation. On macOS, use `⌘⌥S` or `⌘⌥Delete`. (#156, thanks @codewarnab)
+- **Restart a durable canvas in Docker.** After an unclean shutdown, the server can reclaim a stale lock when the container reuses its PID. Keep one writer per data directory. (#162, thanks @RamiNoodle733)
+- **Limit Obsidian decompression.** Imports reject compressed drawing blocks that expand beyond 10 MiB. (#159, thanks @adembilge)
 
 ### v2.2.0 — Editable PNGs & Durable Canvas
 
@@ -625,8 +634,9 @@ npm run test:obsidian # Obsidian .excalidraw.md import, including the 10 MiB lz-
 
 These Chromium tests build the app and start an isolated localhost server. They
 cover frame reload/reconnect, mixed scenes, failed-load sync protection, stale
-responses, clearing/deletion, Mermaid imports, SVG export, dropped images, and
-text measurement after fonts load. They refuse to reuse an existing server; set
+responses, clearing/deletion, Mermaid imports, SVG export, dropped images,
+arrow bindings, elbow routing, and text measurement after fonts load.
+The tests start a fresh server. Set
 `CANVAS_TEST_PORT` if port 51910 is occupied.
 
 ```bash
