@@ -133,6 +133,7 @@ export interface ServerElement extends Omit<ExcalidrawElementBase, 'id'> {
   syncTimestamp?: string;
   text?: string;
   originalText?: string;
+  lineHeight?: number;
   fontSize?: number;
   fontFamily?: string | number;
   label?: {
@@ -142,6 +143,9 @@ export interface ServerElement extends Omit<ExcalidrawElementBase, 'id'> {
   // Arrow element binding: connect arrows to shapes by element ID
   start?: { id: string };
   end?: { id: string };
+  // Imported scenes carry native bindings instead of the shorthand refs.
+  startBinding?: { elementId: string } | null;
+  endBinding?: { elementId: string } | null;
 }
 
 // API Response types
