@@ -501,7 +501,7 @@ app.put('/api/elements/:id', (req: Request, res: Response) => {
       const related: ServerElement[] = [];
       updateBoundText(existingElement, updatedElement, related, updates.label?.text ?? updates.text);
       if (geometryChanged && updatedElement.type !== 'arrow' && updatedElement.type !== 'line') {
-        rerouteBoundArrows(id, related);
+        rerouteBoundArrows(existingElement, updatedElement, related);
       }
       return related;
     });
@@ -855,13 +855,72 @@ function updateBoundText(before: ServerElement, after: ServerElement, changed: S
   changed.push(label);
 }
 
-function rerouteBoundArrows(movedId: string, changed: ServerElement[]): void {
+// Preserve an elbow's attachment and terminal segment direction when its
+// shape moves. A ray towards a stationary bend would make the segment diagonal.
+function moveElbow(el: ServerElement, from: ServerElement, to: ServerElement): boolean {
+  if (!el.elbowed || !Array.isArray(el.points) || el.points.length < 2) return false;
+  const path = el.points.map((p: [number, number] | { x: number; y: number }) => ({
+    x: el.x + (Array.isArray(p) ? p[0] : p.x),
+    y: el.y + (Array.isArray(p) ? p[1] : p.y),
+  }));
+  const last = path.length - 1;
+  const start = path[0]!;
+  const end = path[last]!;
+  // Tiny floating point offsets from edge intersection should not flip an axis.
+  const isHorizontal = (a: typeof start, b: typeof start) =>
+    Math.abs(a.x - b.x) >= Math.abs(a.y - b.y);
+  const horizontal = isHorizontal(start, path[1]!);
+  const endHorizontal = isHorizontal(end, path[last - 1]!);
+  const move = (p: { x: number; y: number }) => {
+    // Keep the gap outside the shape and scale offsets along its edge.
+    const fraction = (v: number, size = 0) => size ? Math.min(1, Math.max(0, v / size)) : 0;
+    p.x += to.x - from.x + fraction(p.x - from.x, from.width) * ((to.width ?? 0) - (from.width ?? 0));
+    p.y += to.y - from.y + fraction(p.y - from.y, from.height) * ((to.height ?? 0) - (from.height ?? 0));
+  };
+  if ((el.start?.id ?? el.startBinding?.elementId) === from.id) move(start);
+  if ((el.end?.id ?? el.endBinding?.elementId) === from.id) move(end);
+  if (last === 1) {
+    // A formerly straight elbow needs two bends once its ends stop lining up.
+    if (start.x !== end.x && start.y !== end.y) {
+      const x = (start.x + end.x) / 2;
+      const y = (start.y + end.y) / 2;
+      if (horizontal) path.splice(1, 0, { x, y: start.y }, { x, y: end.y });
+      else path.splice(1, 0, { x: start.x, y }, { x: end.x, y });
+    }
+  } else {
+    if (horizontal) path[1]!.y = start.y;
+    else path[1]!.x = start.x;
+    if (endHorizontal) path[last - 1]!.y = end.y;
+    else path[last - 1]!.x = end.x;
+  }
+  // Moving a straightened connector back into alignment can collapse both bends.
+  if (path.length === 4 && path[1]!.x === path[2]!.x && path[1]!.y === path[2]!.y &&
+      (start.x === end.x || start.y === end.y)) {
+    path.splice(1, 2);
+  }
+  el.x = start.x;
+  el.y = start.y;
+  el.points = path.map(p => [p.x - start.x, p.y - start.y]);
+  let minX = start.x, maxX = start.x, minY = start.y, maxY = start.y;
+  for (const p of path) {
+    minX = Math.min(minX, p.x);
+    maxX = Math.max(maxX, p.x);
+    minY = Math.min(minY, p.y);
+    maxY = Math.max(maxY, p.y);
+  }
+  el.width = maxX - minX;
+  el.height = maxY - minY;
+  return true;
+}
+
+function rerouteBoundArrows(from: ServerElement, to: ServerElement, changed: ServerElement[]): void {
+  const movedId = from.id;
   elements.forEach(el => {
     if (el.type !== 'arrow' && el.type !== 'line') return;
     if ((el.start?.id ?? el.startBinding?.elementId) !== movedId &&
         (el.end?.id ?? el.endBinding?.elementId) !== movedId) return;
     const before = { ...el };
-    routeArrows([el], elements);
+    if (!moveElbow(el, from, to)) routeArrows([el], elements);
     el.updatedAt = new Date().toISOString();
     el.version = (el.version || 0) + 1;
     changed.push(el);
