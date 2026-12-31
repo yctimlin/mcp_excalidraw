@@ -143,6 +143,8 @@ Notes:
 - **Raw REST**: Use `"label": {"text": "..."}` for shape labels. Use `"start": {"id": "..."}` / `"end": {"id": "..."}` for arrow binding. (Different format!)
 - `fontFamily` must be a string (e.g. `"1"`, `"helvetica"`) or omitted — do NOT pass a number.
 - `points` accepts both `[[x,y]]` tuples and `[{x,y}]` objects.
+- For an unbound line or arrow, use `"width": 0, "height": 120` to draw 120 px straight down. Explicit `points` take precedence.
+- To attach just the start of an arrow, set `startElementId` and specify the free end with the last point relative to `x`, `y`. Moving the shape leaves that end in place.
 - **Curved arrows**: Use `"roundness": {"type": 2}` with 3+ points for smooth curves. Use `"elbowed": true` for right-angle routing.
 - Prefer creating shapes first, then arrows, then alignment/grouping.
 
