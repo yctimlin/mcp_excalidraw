@@ -912,13 +912,21 @@ function requireInitializedState(): void {
   }
 }
 
-// Counts committed element changes since this process started. A browser tab
-// sends the revision its scene is based on when it syncs, so the server can
-// refuse a full-scene overwrite from a tab that missed a change. File uploads
+// Counts element changes since this process started, one step per message that
+// tells the tabs about them. A tab sends the revision its scene is based on
+// when it syncs, so the server can refuse a full-scene overwrite from a tab
+// that missed a change. A gap between two messages shows a tab that it missed
+// one. File uploads
 // and snapshots do not count: a sync never overwrites them.
 let sceneRevision = 0;
 
 export function canvasRevision(): number {
+  return sceneRevision;
+}
+
+// For a committed change that takes more than one message to describe.
+export function advanceCanvasRevision(steps: number): number {
+  sceneRevision += steps;
   return sceneRevision;
 }
 

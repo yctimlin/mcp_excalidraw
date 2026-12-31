@@ -6,7 +6,6 @@ import {
   exportToBlob,
   exportToSvg,
   elementsOverlappingBBox,
-  hashElementsVersion,
   useHandleLibrary
 } from '@excalidraw/excalidraw'
 import type { ExcalidrawElement } from '@excalidraw/excalidraw/element/types'
@@ -16,10 +15,16 @@ import type {
   LibraryPersistenceAdapter
 } from '@excalidraw/excalidraw/data/library'
 import { convertMermaidToExcalidraw, DEFAULT_MERMAID_CONFIG } from './utils/mermaidConverter'
-import { cleanElementForExcalidraw, prepareServerScene, assertScenePreserved } from './utils/scene'
+import {
+  cleanElementForExcalidraw,
+  prepareServerScene,
+  assertScenePreserved,
+  hasEdits,
+  mergeUnsavedEdits
+} from './utils/scene'
 import { preloadCanvasFonts } from './utils/fonts'
 import { CanvasToolbar } from './CanvasToolbar'
-import type { ServerElement } from './utils/scene'
+import type { ServerElement, UnsavedEdits } from './utils/scene'
 import type { MermaidConfig } from '@excalidraw/mermaid-to-excalidraw'
 
 const LIBRARY_STORAGE_KEY = 'excalidraw-canvas-library'
@@ -100,6 +105,7 @@ interface WebSocketMessage {
   mermaidDiagram?: string;
   config?: MermaidConfig;
   requestId?: string;
+  syncId?: string;
   scrollToContent?: boolean;
   scrollToElementId?: string;
   scrollToElementIds?: string[];
@@ -123,12 +129,25 @@ interface ApiResponse {
 type SyncStatus = 'idle' | 'syncing' | 'success' | 'error';
 type SceneLoadStatus = 'loading' | 'ready' | 'failed';
 const AUTO_SYNC_DEBOUNCE_MS = 1200;
+// How often to check whether the user finished a drag or a text edit
+const GESTURE_POLL_MS = 150;
+// A refused sync reloads, merges and tries again, up to this many times
+const MAX_SYNC_ATTEMPTS = 4;
+const EDITED_HERE = -1;
 const SCENE_MUTATIONS = new Set([
   'element_created', 'element_updated', 'element_deleted', 'elements_batch_created'
 ]);
 // Excalidraw hides its theme toggle once the theme prop is set.
 const UI_OPTIONS = { canvasActions: { toggleTheme: true } };
 
+const withoutIds = (edits: UnsavedEdits, ids: string[]): UnsavedEdits => {
+  for (const id of ids) {
+    edits.edited.delete(id)
+    edits.added.delete(id)
+    edits.deleted.delete(id)
+  }
+  return edits
+}
 
 function App(): JSX.Element {
   const [excalidrawAPI, setExcalidrawAPI] = useState<ExcalidrawAPIRefValue | null>(null)
@@ -166,16 +185,26 @@ function App(): JSX.Element {
   const syncInFlightRef = useRef<boolean>(false)
   const suppressAutoSyncCountRef = useRef<number>(0)
   const userInteractedRef = useRef<boolean>(false)
-  // Version hash of the scene the server holds. Excalidraw calls onChange on
-  // every re-render, including the one each sync causes, so autosync only
-  // runs when the scene differs from this.
-  const serverSceneHashRef = useRef<number | null>(null)
+  // versionNonce of each element the server holds, as this tab shows it.
+  // Excalidraw changes the nonce with every edit, so a difference is an unsaved
+  // edit. EDITED_HERE marks an element whose edit is not saved yet. Excalidraw
+  // calls onChange on every re-render, including the one each sync causes, so
+  // autosync only runs when the scene differs from this.
+  const serverNoncesRef = useRef<Map<string, number>>(new Map())
   // Server revision of the scene this tab shows. Sent with each sync so the
   // server can refuse to overwrite changes this tab has not seen.
   const sceneRevisionRef = useRef<number | null>(null)
+  // Newest revision the server told this tab about
+  const latestRevisionRef = useRef<number>(0)
   const rememberRevision = (revision: unknown): void => {
     sceneRevisionRef.current = typeof revision === 'number' ? revision : null
   }
+  const noteLatestRevision = (revision: unknown): void => {
+    if (typeof revision === 'number') latestRevisionRef.current = Math.max(latestRevisionRef.current, revision)
+  }
+  // The sync the server has not confirmed yet, by HTTP response or WebSocket
+  const pendingSyncRef = useRef<{ id: string; nonces: Map<string, number> } | null>(null)
+  const refreshRef = useRef<Promise<void> | null>(null)
   // Image files the server already holds, so each sync uploads only new ones
   const serverFileIdsRef = useRef<Set<string>>(new Set())
   const lastReportedSelectionRef = useRef<string>('')
@@ -223,11 +252,31 @@ function App(): JSX.Element {
     }
   }
 
+  const unsavedEdits = (): UnsavedEdits => {
+    const edits: UnsavedEdits = { edited: new Set(), added: new Set(), deleted: new Set() }
+    const api = excalidrawAPIRef.current
+    // A tab nobody touched has nothing of its own to protect
+    if (!api || !userInteractedRef.current) return edits
+    const current = api.getSceneElements()
+    for (const element of current) {
+      const nonce = serverNoncesRef.current.get(element.id)
+      if (nonce === undefined) edits.added.add(element.id)
+      else if (nonce !== element.versionNonce) edits.edited.add(element.id)
+    }
+    const currentIds = new Set(current.map(el => el.id))
+    for (const id of serverNoncesRef.current.keys()) {
+      if (!currentIds.has(id)) edits.deleted.add(id)
+    }
+    return edits
+  }
+
+  // `unsaved` names the elements of `incoming` that the server does not hold in
+  // this form, so they stay unsaved after the scene is replaced.
   const applyServerScene = (
     incoming: readonly Partial<ExcalidrawElement>[],
     generation: number,
     files?: Record<string, unknown>,
-    opts: { refreshDimensions?: boolean } = {}
+    opts: { refreshDimensions?: boolean; unsaved?: UnsavedEdits } = {}
   ): void => {
     const api = excalidrawAPIRef.current
     if (!api || generation !== sceneGenerationRef.current) return
@@ -242,19 +291,102 @@ function App(): JSX.Element {
       }
       applySceneUpdateWithoutAutoSync(api, { elements: prepared, captureUpdate: CaptureUpdateAction.NEVER })
       assertScenePreserved(prepared, api.getSceneElements())
-      serverSceneHashRef.current = hashElementsVersion(api.getSceneElements())
+      const nonces = new Map<string, number>()
+      for (const element of api.getSceneElements()) {
+        if (opts.unsaved?.added.has(element.id)) continue
+        nonces.set(element.id, opts.unsaved?.edited.has(element.id) ? EDITED_HERE : element.versionNonce)
+      }
+      opts.unsaved?.deleted.forEach(id => nonces.set(id, EDITED_HERE))
+      serverNoncesRef.current = nonces
     } catch (error) {
       applySceneUpdateWithoutAutoSync(api, { elements: previous, captureUpdate: CaptureUpdateAction.NEVER })
       throw error
     }
     sceneLoadStatusRef.current = 'ready'
     setSceneLoadStatus('ready')
+    // Replacing the scene cancelled the autosync that would have saved these
+    if (opts.unsaved && hasEdits(opts.unsaved)) queueAutoSync()
     if (pendingElementLink) {
       const link = pendingElementLink
       pendingElementLink = null
       // Put the link back so the address bar still shows it
       window.history.replaceState(window.history.state, '', link)
       api.scrollToContent(link, { animate: false })
+    }
+  }
+
+  // Replace the scene with a complete server scene, keeping unsaved edits.
+  const applyFullScene = (
+    elements: readonly ServerElement[],
+    revision: unknown,
+    generation: number,
+    files?: Record<string, unknown>
+  ): void => {
+    const api = excalidrawAPIRef.current
+    if (!api || generation !== sceneGenerationRef.current) return
+    const incoming = elements.map(cleanElementForExcalidraw)
+    const edits = unsavedEdits()
+    if (hasEdits(edits)) {
+      // Expand shorthand labels first, so they are matched by their own ids
+      const { elements: merged, unsaved } = mergeUnsavedEdits(
+        prepareServerScene(incoming), api.getSceneElements(), edits
+      )
+      applyServerScene(merged, generation, files, { refreshDimensions: true, unsaved })
+    } else {
+      applyServerScene(incoming, generation, files)
+    }
+    rememberRevision(revision)
+  }
+
+  // Replacing the scene in the middle of a drag or a text edit would break it
+  const isUserMidEdit = (): boolean => {
+    const state = excalidrawAPIRef.current?.getAppState()
+    return Boolean(state && (state.cursorButton === 'down' || state.newElement || state.multiElement ||
+      state.editingTextElement || state.resizingElement || state.selectedElementsAreBeingDragged))
+  }
+
+  // Catch up with the server without pausing the editor. Until this finishes the
+  // tab keeps its old revision, so the server refuses any sync it sends.
+  const refreshScene = (): Promise<void> => {
+    refreshRef.current ??= catchUpWithServer().finally(() => { refreshRef.current = null })
+    return refreshRef.current
+  }
+
+  // The server may have changed while a full load was running
+  const refreshIfBehind = (): void => {
+    const current = sceneRevisionRef.current
+    if (current !== null && current < latestRevisionRef.current) void refreshScene()
+  }
+
+  const catchUpWithServer = async (): Promise<void> => {
+    const socket = websocketRef.current
+    const stopped = (): boolean => websocketRef.current !== socket || !canSyncScene()
+    try {
+      while (!stopped()) {
+        const response = await fetch('/api/elements', { signal: AbortSignal.timeout(10000) })
+        const result: ApiResponse = await response.json()
+        if (!response.ok || !result.success || !Array.isArray(result.elements)) {
+          throw new Error(result.error || 'Invalid scene response')
+        }
+        let files: Record<string, unknown> | undefined
+        if (result.elements.some(el => el.fileId && !serverFileIdsRef.current.has(el.fileId))) {
+          const filesResponse = await fetch('/api/files', { signal: AbortSignal.timeout(10000) })
+          files = (await filesResponse.json() as ApiResponse).files
+          if (!filesResponse.ok || !files) throw new Error('Could not load scene files')
+        }
+        while (!stopped() && isUserMidEdit()) {
+          await new Promise(resolve => setTimeout(resolve, GESTURE_POLL_MS))
+        }
+        if (stopped()) return
+        const current = sceneRevisionRef.current
+        if (typeof result.revision !== 'number' || current === null || result.revision > current) {
+          applyFullScene(result.elements, result.revision, pauseSceneSync(), files)
+        }
+        // More changes can arrive while this one loads
+        if (sceneRevisionRef.current === null || sceneRevisionRef.current >= latestRevisionRef.current) return
+      }
+    } catch (error) {
+      if (!stopped()) failSceneLoad(error)
     }
   }
 
@@ -282,7 +414,10 @@ function App(): JSX.Element {
         const current = api.getSceneElements()
         if (!current.some(el => el.type === 'text')) return
         try {
-          applyServerScene(current, sceneGenerationRef.current, undefined, { refreshDimensions: true })
+          applyServerScene(current, sceneGenerationRef.current, undefined, {
+            refreshDimensions: true,
+            unsaved: unsavedEdits()
+          })
         } catch (error) {
           console.warn('Could not re-measure text after fonts loaded:', error)
         }
@@ -335,8 +470,8 @@ function App(): JSX.Element {
       }
       await preloadCanvasFonts()
       if (generation !== sceneGenerationRef.current) return
-      applyServerScene(result.elements.map(cleanElementForExcalidraw), generation, filesResult.files)
-      rememberRevision(result.revision)
+      applyFullScene(result.elements, result.revision, generation, filesResult.files)
+      refreshIfBehind()
     } catch (error) {
       failSceneLoad(error, generation)
     }
@@ -361,6 +496,8 @@ function App(): JSX.Element {
     socket.onopen = () => {
       if (websocketRef.current !== socket) return
       setIsConnected(true)
+      // A restarted server counts from zero again
+      latestRevisionRef.current = 0
       void loadExistingElements()
     }
 
@@ -406,6 +543,19 @@ function App(): JSX.Element {
       return
     }
 
+    if ((SCENE_MUTATIONS.has(data.type) || data.type === 'canvas_cleared') &&
+        sceneLoadStatusRef.current === 'ready' && typeof data.revision === 'number') {
+      noteLatestRevision(data.revision)
+      const current = sceneRevisionRef.current
+      // A full load already included this change
+      if (current !== null && data.revision <= current) return
+      // A gap means this tab missed a change. A clear needs no earlier scene.
+      if (data.type !== 'canvas_cleared' && (current === null || data.revision !== current + 1)) {
+        void refreshScene()
+        return
+      }
+    }
+
     try {
       const currentElements = excalidrawAPI.getSceneElements()
       const mergeAndApplySceneElements = (incomingElements: Partial<ExcalidrawElement>[]): void => {
@@ -431,7 +581,10 @@ function App(): JSX.Element {
         // update can resize a container (`update_element` with a new width),
         // and without this the label keeps the line breaks computed for the old
         // box — the shape grows, the text stays broken where it was.
-        applyServerScene(mergedElements, pauseSceneSync(), undefined, { refreshDimensions: true })
+        applyServerScene(mergedElements, pauseSceneSync(), undefined, {
+          refreshDimensions: true,
+          unsaved: withoutIds(unsavedEdits(), incomingElements.map(el => el.id!))
+        })
       }
 
       switch (data.type) {
@@ -442,7 +595,8 @@ function App(): JSX.Element {
             // Measure the first scene with the real fonts, not a fallback
             await preloadCanvasFonts()
             if (generation !== sceneGenerationRef.current) return
-            applyServerScene(data.elements.map(cleanElementForExcalidraw), generation, (data as any).files)
+            applyFullScene(data.elements, data.revision, generation, (data as any).files)
+            refreshIfBehind()
           }
           break
 
@@ -482,7 +636,9 @@ function App(): JSX.Element {
           if (!data.elementId) throw new Error('Missing deleted element ID')
           if (data.elementId) {
             const filteredElements = currentElements.filter(el => el.id !== data.elementId)
-            applyServerScene(filteredElements, pauseSceneSync())
+            applyServerScene(filteredElements, pauseSceneSync(), undefined, {
+              unsaved: withoutIds(unsavedEdits(), [data.elementId])
+            })
           }
           break
 
@@ -495,13 +651,17 @@ function App(): JSX.Element {
           break
 
         case 'elements_synced':
-          // The message has no elements. If another tab synced, this tab's
-          // scene is now old, so load the full scene. Our own sync is handled
-          // by its HTTP response, and a tab that is loading or failed keeps
-          // its own recovery path.
-          if (sceneLoadStatusRef.current === 'ready' && !syncInFlightRef.current &&
-              data.revision !== sceneRevisionRef.current) {
-            void loadExistingElements()
+          if (data.syncId && data.syncId === pendingSyncRef.current?.id) {
+            confirmSync(data.syncId, data.revision)
+            if (sceneLoadStatusRef.current === 'ready') break
+          }
+          // Another tab synced. The message has no elements, so get the scene.
+          // A load that is still running checks for this when it finishes. A
+          // failed tab keeps its "Retry loading".
+          noteLatestRevision(data.revision)
+          if (sceneLoadStatusRef.current === 'ready' && typeof data.revision === 'number' &&
+              data.revision > (sceneRevisionRef.current ?? -1)) {
+            void refreshScene()
           }
           break
 
@@ -719,16 +879,22 @@ function App(): JSX.Element {
           if (data.mermaidDiagram) {
             try {
               if (!canSyncScene()) throw new Error('Scene is not fully loaded; Mermaid import is paused')
-              const generation = sceneGenerationRef.current
               const result = await convertMermaidToExcalidraw(data.mermaidDiagram, data.config || DEFAULT_MERMAID_CONFIG)
-              if (!canSyncScene() || generation !== sceneGenerationRef.current) return
-
               if (result.error) {
                 console.error('Mermaid conversion error:', result.error)
                 return
               }
 
               if (result.elements && result.elements.length > 0) {
+                if (sceneLoadStatusRef.current === 'failed' || websocketRef.current?.readyState !== WebSocket.OPEN) return
+                // Every open tab converts the diagram. Only one may add it.
+                if (data.requestId) {
+                  const claim = await fetch(`/api/elements/from-mermaid/${encodeURIComponent(data.requestId)}/claim`, { method: 'POST' })
+                  if (!claim.ok) return
+                }
+                // The diagram is now an unsaved edit of this tab. If the scene
+                // changes before it is saved, the merge keeps it.
+                userInteractedRef.current = true
                 // Regenerate ids so repeated conversions of the same diagram
                 // (mermaid emits stable ids like "A", "B") can't collide with
                 // elements already on the canvas.
@@ -759,8 +925,9 @@ function App(): JSX.Element {
         default:
           console.log('Unknown WebSocket message type:', data.type)
       }
-      if (data.type === 'initial_elements' || data.type === 'canvas_cleared' || SCENE_MUTATIONS.has(data.type)) {
+      if (data.type === 'canvas_cleared' || SCENE_MUTATIONS.has(data.type)) {
         rememberRevision(data.revision)
+        noteLatestRevision(data.revision)
       }
     } catch (error) {
       console.error('Error processing WebSocket message:', error, data)
@@ -787,11 +954,86 @@ function App(): JSX.Element {
     })
   }
 
+  // The server saved this tab's sync. Its WebSocket message and its HTTP
+  // response can arrive in either order; whichever is first counts.
+  const confirmSync = (id: string, revision: unknown): void => {
+    const pending = pendingSyncRef.current
+    if (pending?.id !== id) return
+    pendingSyncRef.current = null
+    // A newer full scene may already be on screen. Never step back from it.
+    if (typeof revision === 'number' && revision <= (sceneRevisionRef.current ?? -1)) return
+    serverNoncesRef.current = pending.nonces
+    rememberRevision(revision)
+    noteLatestRevision(revision)
+  }
+
+  // Sends the scene on screen. Returns 'stale' if the server refused it because
+  // this tab missed a change.
+  const postScene = async (api: ExcalidrawImperativeAPI): Promise<'saved' | 'stale'> => {
+    // Read the elements and their revision together. The image uploads below
+    // take time, and changes that arrive meanwhile are not in these elements.
+    const activeElements = api.getSceneElements().filter(el => !el.isDeleted)
+    const baseRevision = sceneRevisionRef.current ?? undefined
+    // crypto.randomUUID() needs HTTPS, which a shared canvas often lacks
+    const syncId = `${Date.now()}-${Math.random().toString(36).slice(2)}`
+    pendingSyncRef.current = {
+      id: syncId,
+      nonces: new Map(activeElements.map(el => [el.id, el.versionNonce]))
+    }
+    console.log(`Syncing ${activeElements.length} elements to backend`)
+
+    // Upload image files the server lacks, before the elements that use
+    // them. An image element only holds a fileId; without the file the
+    // server keeps a dangling reference and a reload shows a broken image.
+    // One request per file keeps each body under the server's JSON limit.
+    const usedFileIds = new Set(activeElements.flatMap(el =>
+      el.type === 'image' && el.fileId ? [el.fileId as string] : []))
+    const newFiles = Object.values(api.getFiles()).filter(file =>
+      usedFileIds.has(file.id) && file.dataURL && !serverFileIdsRef.current.has(file.id))
+    for (const file of newFiles) {
+      const fileResponse = await fetch('/api/files', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ files: [{
+          id: file.id, dataURL: file.dataURL, mimeType: file.mimeType, created: file.created
+        }] })
+      })
+      if (!fileResponse.ok) throw new Error(`Image upload failed: HTTP ${fileResponse.status}`)
+      serverFileIdsRef.current.add(file.id)
+    }
+
+    const response = await fetch('/api/elements/sync', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        elements: activeElements.map(convertToBackendFormat),
+        timestamp: new Date().toISOString(),
+        baseRevision,
+        syncId
+      })
+    })
+    const result: ApiResponse = await response.json()
+    if (response.status === 409) {
+      pendingSyncRef.current = null
+      noteLatestRevision(result.revision)
+      return 'stale'
+    }
+    if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`)
+    confirmSync(syncId, result.revision)
+    console.log(`Sync successful: ${result.count} elements synced`)
+    return 'saved'
+  }
+
   // Main sync function
   const syncToBackend = async (options: { silent?: boolean } = {}): Promise<void> => {
     const { silent = false } = options
     // Every caller, including manual sync and Mermaid, must respect a failed
     // restore. A user interaction alone is not evidence of a complete scene.
+    if (!canSyncScene()) return
+    // Syncing now would only be refused
+    if (refreshRef.current) await refreshRef.current
     if (!canSyncScene()) return
 
     // Read through the ref: WS message handlers attached at mount capture a
@@ -816,75 +1058,24 @@ function App(): JSX.Element {
       setSyncStatus('syncing')
     }
 
+    let saved = false
     try {
-      // 1. Get current elements
-      const currentElements = api.getSceneElements()
-      const syncedHash = hashElementsVersion(currentElements)
-      console.log(`Syncing ${currentElements.length} elements to backend`)
-
-      // Filter out deleted elements
-      const activeElements = currentElements.filter(el => !el.isDeleted)
-
-      // 2. Upload image files the server lacks, before the elements that use
-      // them. An image element only holds a fileId; without the file the
-      // server keeps a dangling reference and a reload shows a broken image.
-      // One request per file keeps each body under the server's JSON limit.
-      const usedFileIds = new Set(activeElements.flatMap(el =>
-        el.type === 'image' && el.fileId ? [el.fileId as string] : []))
-      const newFiles = Object.values(api.getFiles()).filter(file =>
-        usedFileIds.has(file.id) && file.dataURL && !serverFileIdsRef.current.has(file.id))
-      for (const file of newFiles) {
-        const fileResponse = await fetch('/api/files', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ files: [{
-            id: file.id, dataURL: file.dataURL, mimeType: file.mimeType, created: file.created
-          }] })
-        })
-        if (!fileResponse.ok) throw new Error(`Image upload failed: HTTP ${fileResponse.status}`)
-        serverFileIdsRef.current.add(file.id)
-      }
-
-      // 3. Convert to backend format
-      const backendElements = activeElements.map(convertToBackendFormat)
-
-      // 4. Send to backend
-      const response = await fetch('/api/elements/sync', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          elements: backendElements,
-          timestamp: new Date().toISOString(),
-          baseRevision: sceneRevisionRef.current ?? undefined
-        })
-      })
-
-      if (response.ok) {
-        const result: ApiResponse = await response.json()
-        serverSceneHashRef.current = syncedHash
-        rememberRevision(result.revision)
-        setLastSyncTime(new Date())
-        console.log(`Sync successful: ${result.count} elements synced`)
-
-        if (!silent) {
-          setSyncStatus('success')
-          // Reset status after 2 seconds
-          setTimeout(() => setSyncStatus('idle'), 2000)
-        }
-      } else if (response.status === 409) {
-        // This tab missed a change. Saving would erase it, so show the
-        // server's scene instead.
+      for (let attempt = 0; !saved && attempt < MAX_SYNC_ATTEMPTS; attempt++) {
+        saved = await postScene(api) === 'saved'
+        if (saved) break
+        // This tab missed a change. Load it, keep the unsaved edits, try again.
         console.warn('Sync refused: the canvas changed on the server. Reloading the scene.')
-        if (!silent) setSyncStatus('error')
-        void loadExistingElements()
-      } else {
-        const error: ApiResponse = await response.json()
-        console.error('Sync failed:', error.error)
-        if (!silent) {
-          setSyncStatus('error')
-        }
+        await refreshScene()
+        if (!canSyncScene()) break
+        // Nothing of ours is left to save, so the tab already matches the server
+        saved = !hasEdits(unsavedEdits())
+      }
+      if (!saved) throw new Error('The canvas keeps changing on the server')
+      setLastSyncTime(new Date())
+      if (!silent) {
+        setSyncStatus('success')
+        // Reset status after 2 seconds
+        setTimeout(() => setSyncStatus('idle'), 2000)
       }
     } catch (error) {
       console.error('Sync error:', error)
@@ -894,21 +1085,21 @@ function App(): JSX.Element {
     } finally {
       syncInFlightRef.current = false
     }
+    // Edits made while this sync was running
+    if (saved && !autoSyncTimerRef.current && hasEdits(unsavedEdits())) queueAutoSync()
   }
 
   const scheduleAutoSync = (): void => {
-    if (!canSyncScene() || !excalidrawAPI) {
+    if (!canSyncScene() || suppressAutoSyncCountRef.current > 0) {
       return
     }
-    if (!userInteractedRef.current) {
+    if (!hasEdits(unsavedEdits())) {
       return
     }
-    if (suppressAutoSyncCountRef.current > 0) {
-      return
-    }
-    if (hashElementsVersion(excalidrawAPI.getSceneElements()) === serverSceneHashRef.current) {
-      return
-    }
+    queueAutoSync()
+  }
+
+  const queueAutoSync = (): void => {
     if (autoSyncTimerRef.current) {
       clearTimeout(autoSyncTimerRef.current)
     }
@@ -933,6 +1124,8 @@ function App(): JSX.Element {
       if (!response.ok) throw new Error('Could not clear the saved canvas')
       // The server broadcasts canvas_cleared. HTTP is a fallback when that
       // message has not arrived; do not overwrite a newer WebSocket scene.
+      // The user cleared everything, so there are no edits left to keep.
+      if (generation === sceneGenerationRef.current) applyServerScene([], generation)
       if (generation === sceneGenerationRef.current) await loadExistingElements()
     } catch (error) {
       failSceneLoad(error, generation)

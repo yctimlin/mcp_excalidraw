@@ -37,6 +37,7 @@ import {
   CanvasFileReferenceError,
   CanvasPersistenceError,
   acquireDurableStateLock,
+  advanceCanvasRevision,
   canvasRevision,
   commitCanvasMutation,
   durableStatePath,
@@ -103,7 +104,7 @@ function getActiveSelection(): string[] {
 // Broadcast to all connected clients
 function broadcast(message: WebSocketMessage): void {
   // Every message carries the scene revision, so a tab knows which state it holds.
-  const data = JSON.stringify({ ...message, revision: canvasRevision() });
+  const data = JSON.stringify({ revision: canvasRevision(), ...message });
   clients.forEach(client => {
     try {
       if (client.readyState === WebSocket.OPEN) {
@@ -115,6 +116,18 @@ function broadcast(message: WebSocketMessage): void {
     }
   });
 }
+
+// Announce one committed change that needs several messages. Each message gets
+// its own revision, so a tab that saw only some of them is not up to date.
+function broadcastSceneChange(messages: WebSocketMessage[]): void {
+  const first = advanceCanvasRevision(messages.length - 1) - (messages.length - 1);
+  messages.forEach((message, index) => broadcast({ ...message, revision: first + index }));
+}
+
+// Mermaid diagrams that no tab has taken yet. Every tab converts a diagram, and
+// only the tab that claims it adds it, so two open tabs do not add it twice.
+const MAX_UNCLAIMED_DIAGRAMS = 100;
+const unclaimedDiagrams = new Set<string>();
 
 function normalizeLineBreakMarkup(text: string): string {
   return text
@@ -515,10 +528,10 @@ app.put('/api/elements/:id', (req: Request, res: Response) => {
       type: 'element_updated',
       element: updatedElement
     };
-    broadcast(message);
-    for (const element of changed) {
-      broadcast({ type: 'element_updated', element } as ElementUpdatedMessage);
-    }
+    broadcastSceneChange([
+      message,
+      ...changed.map(element => ({ type: 'element_updated', element }) as ElementUpdatedMessage)
+    ]);
 
     res.json({
       success: true,
@@ -979,20 +992,19 @@ app.post('/api/elements/batch', (req: Request, res: Response) => {
     });
 
     // Publish only after clear + replacement have reached one checkpoint.
-    if (replace) {
-      broadcast({
-        type: 'canvas_cleared',
-        timestamp: new Date().toISOString()
-      });
-      logger.info(`Canvas replaced: ${replacedCount} existing elements removed`);
-    }
-
-    // Broadcast to all connected clients
     const message: BatchCreatedMessage = {
       type: 'elements_batch_created',
       elements: createdElements
     };
-    broadcast(message);
+    if (replace) {
+      broadcastSceneChange([
+        { type: 'canvas_cleared', timestamp: new Date().toISOString() },
+        message
+      ]);
+      logger.info(`Canvas replaced: ${replacedCount} existing elements removed`);
+    } else {
+      broadcast(message);
+    }
 
     res.json({
       success: true,
@@ -1025,9 +1037,16 @@ app.post('/api/elements/from-mermaid', (req: Request, res: Response) => {
       hasConfig: !!config
     });
 
+    const requestId = generateId();
+    unclaimedDiagrams.add(requestId);
+    if (unclaimedDiagrams.size > MAX_UNCLAIMED_DIAGRAMS) {
+      unclaimedDiagrams.delete(unclaimedDiagrams.values().next().value!);
+    }
+
     // Broadcast to all WebSocket clients to process the Mermaid diagram
     broadcast({
       type: 'mermaid_convert',
+      requestId,
       mermaidDiagram,
       config: config || {},
       timestamp: new Date().toISOString()
@@ -1049,11 +1068,19 @@ app.post('/api/elements/from-mermaid', (req: Request, res: Response) => {
   }
 });
 
+// The first tab that converted a diagram claims it; the others get a 409
+app.post('/api/elements/from-mermaid/:requestId/claim', (req: Request, res: Response) => {
+  if (!unclaimedDiagrams.delete(req.params.requestId!)) {
+    return res.status(409).json({ success: false, error: 'Another tab already added this diagram' });
+  }
+  res.json({ success: true });
+});
+
 // Sync elements from frontend (overwrite sync)
 app.post('/api/elements/sync', (req: Request, res: Response) => {
   try {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
-    const { elements: frontendElements, timestamp, baseRevision } = body;
+    const { elements: frontendElements, timestamp, baseRevision, syncId } = body;
 
     // Validate input data
     if (!Array.isArray(frontendElements)) {
@@ -1120,7 +1147,9 @@ app.post('/api/elements/sync', (req: Request, res: Response) => {
       type: 'elements_synced',
       count: successCount,
       timestamp: new Date().toISOString(),
-      source: 'manual_sync'
+      source: 'manual_sync',
+      // Lets the tab that sent this sync recognise it as its own
+      ...(typeof syncId === 'string' ? { syncId } : {})
     });
 
     // 4. Return sync results

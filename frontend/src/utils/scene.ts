@@ -436,3 +436,55 @@ export const prepareServerScene = (
   assertScenePreserved(elements, restored)
   return restored
 }
+
+// What this tab changed since the last scene it shared with the server.
+export interface UnsavedEdits {
+  /** Elements the server has, changed here */
+  edited: Set<string>;
+  /** Elements the server does not have yet */
+  added: Set<string>;
+  /** Elements the server has, deleted here */
+  deleted: Set<string>;
+}
+
+export const hasEdits = (edits: UnsavedEdits): boolean =>
+  edits.edited.size + edits.added.size + edits.deleted.size > 0
+
+/**
+ * Puts this tab's unsaved edits on top of a newer server scene.
+ *
+ * Only elements this tab changed are kept from the local scene; everything else
+ * comes from the server. If both sides changed one element, the local edit wins,
+ * as a later edit would. If the server deleted an element that was edited here,
+ * it stays deleted.
+ */
+export const mergeUnsavedEdits = (
+  server: readonly ExcalidrawElement[],
+  local: readonly ExcalidrawElement[],
+  edits: UnsavedEdits
+): { elements: ExcalidrawElement[]; unsaved: UnsavedEdits } => {
+  const localById = new Map(local.map(el => [el.id, el]))
+  const serverIds = new Set(server.map(el => el.id))
+  const unsaved: UnsavedEdits = {
+    // An added element can already be on the server if a sync response was lost
+    edited: new Set([...edits.edited, ...edits.added].filter(id => serverIds.has(id))),
+    added: new Set([...edits.added].filter(id => !serverIds.has(id))),
+    deleted: new Set([...edits.deleted].filter(id => serverIds.has(id))),
+  }
+
+  const merged = server.filter(el => !unsaved.deleted.has(el.id)).map(el => {
+    const mine = unsaved.edited.has(el.id) ? localById.get(el.id) : undefined
+    if (!mine) return el
+    // Keep labels and arrows that either side attached. Preparing the scene
+    // drops the references whose element is gone.
+    const bound = new Map([...(el.boundElements ?? []), ...(mine.boundElements ?? [])].map(b => [b.id, b]))
+    return { ...mine, boundElements: bound.size > 0 ? [...bound.values()] : null }
+  })
+  merged.push(...local.filter(el => unsaved.added.has(el.id)))
+
+  const frameIds = new Set(merged.filter(isFrame).map(el => el.id))
+  return {
+    elements: merged.map(el => el.frameId && !frameIds.has(el.frameId) ? { ...el, frameId: null } : el) as ExcalidrawElement[],
+    unsaved,
+  }
+}
