@@ -161,6 +161,53 @@ async function checkFreeEndpoints(callTool, expandElementsForExport) {
   }
 }
 
+async function checkDuplicateReferences(duplicateElements) {
+  await request('/api/elements/clear', { method: 'DELETE' });
+  await request('/api/elements/batch', {
+    method: 'POST',
+    ...json({ elements: [
+      { id: 'a', type: 'rectangle', x: 0, y: 0, width: 160, height: 80, groupIds: ['g'], boundElements: [{ id: 'ab', type: 'arrow' }, { id: 'a-label', type: 'text' }] },
+      { id: 'a-label', type: 'text', x: 60, y: 30, text: 'A', containerId: 'a', frameId: 'frame' },
+      { id: 'b', type: 'rectangle', x: 300, y: 0, width: 160, height: 80, groupIds: ['g'] },
+      { id: 'ab', type: 'arrow', x: 0, y: 0, start: { id: 'a' }, end: { id: 'b' }, startBinding: { elementId: 'a' }, endBinding: { elementId: 'b' } },
+    ] }),
+  });
+  const arrow = (await request('/api/elements/ab')).body.element;
+
+  const { canvasElements: [a, label, b, ab] } = await duplicateElements(['a', 'a-label', 'b', 'ab'], 0, 300);
+  assert(ab.start.id === a.id && ab.end.id === b.id, `copied arrow is bound to ${ab.start.id} and ${ab.end.id}`);
+  assert(ab.startBinding.elementId === a.id && ab.endBinding.elementId === b.id, 'copied arrow kept its bindings to the originals');
+  assert(
+    Math.abs(ab.x - arrow.x) < 0.01 && Math.abs(ab.y - (arrow.y + 300)) < 0.01,
+    `copied arrow is at ${ab.x}, ${ab.y}, not at the offset from ${arrow.x}, ${arrow.y}`,
+  );
+  assert(label.containerId === a.id, 'copied label is still contained in the original');
+  assert(label.frameId === 'frame', 'copy left the frame of its original');
+  assert(
+    JSON.stringify(a.boundElements.map(bound => bound.id)) === JSON.stringify([ab.id, label.id]),
+    `copied shape lists ${JSON.stringify(a.boundElements)} as bound`,
+  );
+  assert(a.groupIds[0] === b.groupIds[0] && a.groupIds[0] !== 'g', 'copies joined the group of the originals');
+
+  // Shapes left out of the selection: the arrow keeps its size and moves by the offset.
+  const { canvasElements: [alone] } = await duplicateElements(['ab'], 0, 300);
+  assert(!alone.start && !alone.end && !alone.startBinding && !alone.endBinding, 'arrow copied alone is still bound');
+  assert(
+    alone.x === arrow.x && alone.y === arrow.y + 300 && JSON.stringify(alone.points) === JSON.stringify(arrow.points),
+    `arrow copied alone is at ${alone.x}, ${alone.y} with ${JSON.stringify(alone.points)}`,
+  );
+
+  // One shape copied: that end follows the copy, the other stays at the offset.
+  const { canvasElements: [a2, half] } = await duplicateElements(['a', 'ab'], 0, 300);
+  assert(half.start.id === a2.id && !half.end, 'half-copied arrow has the wrong bindings');
+  const [lastX, lastY] = arrow.points[arrow.points.length - 1];
+  const [halfX, halfY] = half.points[half.points.length - 1];
+  assert(
+    Math.abs(half.x + halfX - (arrow.x + lastX)) < 0.01 && Math.abs(half.y + halfY - (arrow.y + lastY + 300)) < 0.01,
+    'free end of a half-copied arrow is not at the offset',
+  );
+}
+
 async function checkBoundArrowsKeepWaypoints() {
   await request('/api/elements/clear', { method: 'DELETE' });
   const from = { id: 'from', type: 'rectangle', x: 100, y: 100, width: 160, height: 44 };
@@ -456,6 +503,7 @@ try {
   await waitForHealth(child, () => output.trim());
   const { importScene, buildSceneFile } = await import('../dist/core/scene-io.js');
   const { callExcalidrawTool } = await import('../dist/core/mcp-dispatch.js');
+  const { duplicateElements } = await import('../dist/core/geometry.js');
   const { expandElementsForExport } = await import('../dist/core/expand-elements.js');
 
   const checks = [
@@ -468,6 +516,7 @@ try {
     ['imported labels and arrows follow updates', () => checkImportedBindings(callExcalidrawTool, importScene, buildSceneFile)],
     ['native labels keep their offsets and unbound endpoints stay put', () => checkNativeBindings(importScene)],
     ['unbound lines and arrows keep their width and height', () => checkUnboundLinesKeepTheirSize(callExcalidrawTool, expandElementsForExport)],
+    ['duplicated elements refer to each other, not to the originals', () => checkDuplicateReferences(duplicateElements)],
     ['CLI snapshot restore is atomic and keeps frames', checkCliSnapshotRestore],
     ['MCP snapshot restore is atomic and keeps frames', () => checkMcpSnapshotRestore(callExcalidrawTool)],
   ];
