@@ -206,6 +206,17 @@ async function checkDuplicateReferences(duplicateElements) {
     Math.abs(half.x + halfX - (arrow.x + lastX)) < 0.01 && Math.abs(half.y + halfY - (arrow.y + lastY + 300)) < 0.01,
     'free end of a half-copied arrow is not at the offset',
   );
+
+  // Repeated IDs produce independent copies, even when the input is interleaved.
+  const ids = ['a', 'a', 'ab', 'b', 'ab', 'b'];
+  const { canvasElements: copies } = await duplicateElements(ids, 0, 600);
+  const stored = new Set((await request('/api/elements')).body.elements.map(el => el.id));
+  assert(new Set(copies.map(el => el.id)).size === ids.length, 'repeated inputs reused a copy ID');
+  assert(copies.every(el => stored.has(el.id) && !ids.includes(el.id)), 'a copy was not persisted independently');
+  const [a3, a4, ab3, b3, ab4, b4] = copies;
+  assert(ab3.start.id === a3.id && ab3.end.id === b3.id, 'first arrow bound to the wrong copies');
+  assert(ab4.start.id === a4.id && ab4.end.id === b4.id, 'second arrow bound to the wrong copies');
+  assert(a3.groupIds[0] !== a4.groupIds[0], 'repeated copies shared a group');
 }
 
 async function checkBoundArrowsKeepWaypoints() {
