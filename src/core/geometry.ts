@@ -257,21 +257,27 @@ export async function duplicateElements(
   offsetX = 20,
   offsetY = 20
 ): Promise<{ duplicates: ServerElement[]; canvasElements: ServerElement[] | null; offsetX: number; offsetY: number }> {
-  const originals: ServerElement[] = [];
-  const newIds = new Map<string, string>();
+  type CopyBatch = { ids: Map<string, string>; groups: Map<string, string> };
+  const originals: { original: ServerElement; batch: CopyBatch }[] = [];
+  const counts = new Map<string, number>();
+  const batches: CopyBatch[] = [];
   for (const id of elementIds) {
     const original = await getElementFromCanvas(id);
     if (!original) {
       logger.warn(`Element ${id} not found, skipping duplicate`);
       continue;
     }
-    originals.push(original);
-    newIds.set(original.id, generateId());
+    // Bind the nth copy only to other nth copies, preserving input order.
+    const occurrence = counts.get(original.id) ?? 0;
+    counts.set(original.id, occurrence + 1);
+    const batch = batches[occurrence] ??= { ids: new Map(), groups: new Map() };
+    batch.ids.set(original.id, generateId());
+    originals.push({ original, batch });
   }
 
   const duplicates: ServerElement[] = [];
-  const newGroupIds = new Map<string, string>();
-  for (const original of originals) {
+  for (const { original, batch } of originals) {
+    const { ids: newIds, groups: newGroupIds } = batch;
     const { createdAt, updatedAt, version, syncedAt, source, syncTimestamp, ...rest } = original as any;
     const duplicate: ServerElement = {
       ...rest,
