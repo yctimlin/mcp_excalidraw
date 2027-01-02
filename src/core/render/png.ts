@@ -81,6 +81,7 @@ const PNG_WORKER_TIMEOUT_MS = Number(process.env.EXCALIDRAW_PNG_WORKER_TIMEOUT_M
 export async function svgToPngIsolated(svg: string, options: PngOptions): Promise<PngResult> {
   return new Promise<PngResult>((resolve, reject) => {
     const child = spawn(process.execPath, [PNG_WORKER_PATH], {
+      windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
       env: process.env
     });
