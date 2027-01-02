@@ -37,6 +37,8 @@ import {
   CanvasFileReferenceError,
   CanvasPersistenceError,
   acquireDurableStateLock,
+  advanceCanvasRevision,
+  canvasRevision,
   commitCanvasMutation,
   durableStatePath,
   loadDurableState,
@@ -101,7 +103,8 @@ function getActiveSelection(): string[] {
 
 // Broadcast to all connected clients
 function broadcast(message: WebSocketMessage): void {
-  const data = JSON.stringify(message);
+  // Every message carries the scene revision, so a tab knows which state it holds.
+  const data = JSON.stringify({ revision: canvasRevision(), ...message });
   clients.forEach(client => {
     try {
       if (client.readyState === WebSocket.OPEN) {
@@ -113,6 +116,18 @@ function broadcast(message: WebSocketMessage): void {
     }
   });
 }
+
+// Announce one committed change that needs several messages. Each message gets
+// its own revision, so a tab that saw only some of them is not up to date.
+function broadcastSceneChange(messages: WebSocketMessage[]): void {
+  const first = advanceCanvasRevision(messages.length - 1) - (messages.length - 1);
+  messages.forEach((message, index) => broadcast({ ...message, revision: first + index }));
+}
+
+// Mermaid diagrams that no tab has taken yet. Every tab converts a diagram, and
+// only the tab that claims it adds it, so two open tabs do not add it twice.
+const MAX_UNCLAIMED_DIAGRAMS = 100;
+const unclaimedDiagrams = new Set<string>();
 
 function normalizeLineBreakMarkup(text: string): string {
   return text
@@ -192,6 +207,7 @@ wss.on('connection', (ws: WebSocket) => {
   const initialMessage: InitialElementsMessage & { files?: Record<string, ExcalidrawFile> } = {
     type: 'initial_elements',
     elements: Array.from(elements.values()),
+    revision: canvasRevision(),
     ...(files.size > 0 ? { files: filesObj } : {})
   };
   ws.send(JSON.stringify(initialMessage));
@@ -384,7 +400,8 @@ app.get('/api/elements', (req: Request, res: Response) => {
     res.json({
       success: true,
       elements: elementsArray,
-      count: elementsArray.length
+      count: elementsArray.length,
+      revision: canvasRevision()
     });
   } catch (error) {
     logger.error('Error fetching elements:', error);
@@ -511,10 +528,10 @@ app.put('/api/elements/:id', (req: Request, res: Response) => {
       type: 'element_updated',
       element: updatedElement
     };
-    broadcast(message);
-    for (const element of changed) {
-      broadcast({ type: 'element_updated', element } as ElementUpdatedMessage);
-    }
+    broadcastSceneChange([
+      message,
+      ...changed.map(element => ({ type: 'element_updated', element }) as ElementUpdatedMessage)
+    ]);
 
     res.json({
       success: true,
@@ -975,20 +992,19 @@ app.post('/api/elements/batch', (req: Request, res: Response) => {
     });
 
     // Publish only after clear + replacement have reached one checkpoint.
-    if (replace) {
-      broadcast({
-        type: 'canvas_cleared',
-        timestamp: new Date().toISOString()
-      });
-      logger.info(`Canvas replaced: ${replacedCount} existing elements removed`);
-    }
-
-    // Broadcast to all connected clients
     const message: BatchCreatedMessage = {
       type: 'elements_batch_created',
       elements: createdElements
     };
-    broadcast(message);
+    if (replace) {
+      broadcastSceneChange([
+        { type: 'canvas_cleared', timestamp: new Date().toISOString() },
+        message
+      ]);
+      logger.info(`Canvas replaced: ${replacedCount} existing elements removed`);
+    } else {
+      broadcast(message);
+    }
 
     res.json({
       success: true,
@@ -1021,9 +1037,16 @@ app.post('/api/elements/from-mermaid', (req: Request, res: Response) => {
       hasConfig: !!config
     });
 
+    const requestId = generateId();
+    unclaimedDiagrams.add(requestId);
+    if (unclaimedDiagrams.size > MAX_UNCLAIMED_DIAGRAMS) {
+      unclaimedDiagrams.delete(unclaimedDiagrams.values().next().value!);
+    }
+
     // Broadcast to all WebSocket clients to process the Mermaid diagram
     broadcast({
       type: 'mermaid_convert',
+      requestId,
       mermaidDiagram,
       config: config || {},
       timestamp: new Date().toISOString()
@@ -1045,11 +1068,19 @@ app.post('/api/elements/from-mermaid', (req: Request, res: Response) => {
   }
 });
 
+// The first tab that converted a diagram claims it; the others get a 409
+app.post('/api/elements/from-mermaid/:requestId/claim', (req: Request, res: Response) => {
+  if (!unclaimedDiagrams.delete(req.params.requestId!)) {
+    return res.status(409).json({ success: false, error: 'Another tab already added this diagram' });
+  }
+  res.json({ success: true });
+});
+
 // Sync elements from frontend (overwrite sync)
 app.post('/api/elements/sync', (req: Request, res: Response) => {
   try {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
-    const { elements: frontendElements, timestamp } = body;
+    const { elements: frontendElements, timestamp, baseRevision, syncId } = body;
 
     // Validate input data
     if (!Array.isArray(frontendElements)) {
@@ -1061,8 +1092,21 @@ app.post('/api/elements/sync', (req: Request, res: Response) => {
 
     logger.info(`Sync request received: ${frontendElements.length} elements`, {
       timestamp,
-      elementCount: frontendElements.length
+      elementCount: frontendElements.length,
+      baseRevision
     });
+
+    // A sync replaces the whole scene. If the tab's scene is older than the
+    // server's, the tab missed a change, and saving it would erase that change.
+    // Callers that send no baseRevision (older tabs, scripts) keep the old behaviour.
+    if (typeof baseRevision === 'number' && baseRevision !== canvasRevision()) {
+      logger.warn(`Rejected stale sync: tab revision ${baseRevision}, server revision ${canvasRevision()}`);
+      return res.status(409).json({
+        success: false,
+        error: 'The canvas changed since this tab loaded it. Reload the scene before syncing.',
+        revision: canvasRevision()
+      });
+    }
 
     // Record element count before sync
     const beforeCount = elements.size;
@@ -1103,7 +1147,9 @@ app.post('/api/elements/sync', (req: Request, res: Response) => {
       type: 'elements_synced',
       count: successCount,
       timestamp: new Date().toISOString(),
-      source: 'manual_sync'
+      source: 'manual_sync',
+      // Lets the tab that sent this sync recognise it as its own
+      ...(typeof syncId === 'string' ? { syncId } : {})
     });
 
     // 4. Return sync results
@@ -1113,7 +1159,8 @@ app.post('/api/elements/sync', (req: Request, res: Response) => {
       count: successCount,
       syncedAt: new Date().toISOString(),
       beforeCount,
-      afterCount: elements.size
+      afterCount: elements.size,
+      revision: canvasRevision()
     });
 
   } catch (error) {
@@ -1146,7 +1193,7 @@ app.post('/api/files', (req: Request, res: Response) => {
 
     commitCanvasMutation(() => {
       preparedFiles.forEach(file => files.set(file.id, file));
-    });
+    }, { changesElements: false });
     // Broadcast only after every referenced blob and the checkpoint are durable.
     broadcast({ type: 'files_added', files: fileList });
     res.json({ success: true, count: fileList.length });
@@ -1167,7 +1214,7 @@ app.delete('/api/files/:id', (req: Request, res: Response) => {
     if (!files.has(id)) {
       return res.status(404).json({ success: false, error: `File with ID ${id} not found` });
     }
-    commitCanvasMutation(() => files.delete(id));
+    commitCanvasMutation(() => files.delete(id), { changesElements: false });
     broadcast({ type: 'file_deleted', fileId: id });
     res.json({ success: true });
   } catch (error) {
@@ -1524,7 +1571,7 @@ app.post('/api/snapshots', (req: Request, res: Response) => {
       createdAt: new Date().toISOString()
     };
 
-    commitCanvasMutation(() => snapshots.set(name, snapshot));
+    commitCanvasMutation(() => snapshots.set(name, snapshot), { changesElements: false });
     logger.info(`Snapshot saved: "${name}" with ${snapshot.elements.length} elements`);
 
     res.json({
